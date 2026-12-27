@@ -53,9 +53,14 @@ const open = async (page, title) => { await page.locator('#list a', { hasText: t
 const edit = async (page, title, body) => { await open(page, title); await page.click('main a.button'); await page.fill('#edit-body', body); };
 const save = page => page.click('#editor button:text-is("Save")');
 const says = (page, words) => page.locator('#editor [role=status]', { hasText: words }).waitFor();
+async function holdSaves(page) { // saves from this tab wait until the returned function is called
+  let confirm; const held = new Promise(done => { confirm = done; });
+  await page.route('**/repos/**', async route => { if (route.request().method() === 'PUT') await held; await route.continue(); });
+  return confirm;
+}
 const comeBack = page => page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
 
-describe('app', { concurrency: 6 }, () => {
+describe('app', { concurrency: 8 }, () => {
   test('without the right key no notes show, and signing out clears them', async t => {
     const { github, device } = await start(t);
     const page = await device();
@@ -154,6 +159,93 @@ describe('app', { concurrency: 6 }, () => {
     await page.locator('article', { hasText: 'Longer edit' }).waitFor();
     assert.match(text('overfitting'), /Longer edit/);
     assert.equal(await page.locator('#list a', { hasText: 'Unsaved' }).count(), 0);
+  });
+
+  test('text typed after pressing Save on a slow connection is kept', async t => {
+    const { github, device, text } = await start(t);
+    const page = await device();
+    await signIn(page, github.url);
+    const confirm = await holdSaves(page);
+    await edit(page, 'Overfitting', 'First'); await save(page);
+    await page.goBack(); await page.click('text=Continue editing');
+    await page.locator('main', { hasText: 'still being saved' }).waitFor();
+    confirm();
+    await page.fill('#edit-body', 'First and second'); // the editor opened by itself
+    await save(page);
+    await page.locator('article', { hasText: 'First and second' }).waitFor();
+    assert.match(text('overfitting'), /First and second/);
+    assert.equal(await page.locator('#list a', { hasText: 'Unsaved' }).count(), 0);
+
+    const confirmNew = await holdSaves(page);
+    await page.click('text=New note'); await page.fill('#edit-title', 'One'); await save(page);
+    await page.goBack(); await page.click('text=New note');
+    confirmNew();
+    await page.fill('#edit-title', 'Two'); await save(page);
+    await page.locator('main h1', { hasText: 'Two' }).waitFor();
+    assert.ok(text('one') && text('two'));
+  });
+
+  test('a slow save does not pull you away from another note', async t => {
+    const { github, device, text } = await start(t);
+    const page = await device();
+    await signIn(page, github.url);
+    const confirm = await holdSaves(page);
+    await edit(page, 'Overfitting', 'Slow one'); await save(page);
+    await edit(page, 'Recall', 'Typing here');
+    confirm();
+    await page.waitForFunction(() => !localStorage.getItem('draft:me/notes:overfitting'));
+    assert.match(text('overfitting'), /Slow one/);
+    assert.equal(await page.inputValue('#edit-body'), 'Typing here');
+  });
+
+  test('two tabs cannot replace or delete each other\'s text', async t => {
+    const { github, device, text } = await start(t);
+    const one = await device();
+    await signIn(one, github.url);
+    const two = await one.device.newPage(); await two.goto(github.url);
+    await edit(one, 'Overfitting', 'From tab one');
+    await open(two, 'Overfitting'); await two.click('main a.button');
+    await two.locator('main', { hasText: 'in another tab' }).waitFor();
+    assert.equal(await two.locator('#edit-body').count(), 0);
+    await one.bringToFront(); // Edge slows down a tab nobody is looking at
+    await save(one); // the waiting tab opens by itself, with the version that was just saved
+    await two.waitForSelector('#edit-body');
+    assert.equal(await two.inputValue('#edit-body'), 'From tab one');
+    await two.bringToFront(); await two.fill('#edit-body', 'Then tab two');
+
+    await one.bringToFront(); await one.locator('article', { hasText: 'From tab one' }).waitFor();
+    await one.click('main a.button'); await one.click('text=Edit here instead'); // take it back: the draft comes along
+    await one.waitForSelector('#edit-body');
+    assert.equal(await one.inputValue('#edit-body'), 'Then tab two');
+    await says(two, 'typing here is switched off');
+    assert.ok(await two.isDisabled('#edit-body'));
+    await save(one); await one.locator('article', { hasText: 'Then tab two' }).waitFor();
+    assert.match(text('overfitting'), /Then tab two/);
+
+    await one.click('text=New note'); await one.fill('#edit-title', 'Tab one note');
+    await two.bringToFront(); await two.click('text=New note'); await two.locator('main', { hasText: 'in another tab' }).waitFor();
+    await one.close(); // closing a tab frees the draft
+    await two.waitForSelector('#edit-title');
+    assert.equal(await two.inputValue('#edit-title'), 'Tab one note');
+  });
+
+  test('taking over while the other tab is saving keeps the newer text', async t => {
+    const { github, device, text } = await start(t);
+    const one = await device();
+    await signIn(one, github.url);
+    const two = await one.device.newPage(); await two.goto(github.url);
+    const confirm = await holdSaves(one);
+    await edit(one, 'Overfitting', 'First'); await save(one);
+    await open(two, 'Overfitting'); await two.click('main a.button'); await two.click('text=Edit here instead');
+    await two.fill('#edit-body', 'First and more');
+    confirm(); await one.locator('article', { hasText: 'First' }).waitFor();
+    await two.reload();
+    assert.equal(await two.inputValue('#edit-body'), 'First and more');
+    await save(two); // GitHub has "First" by now, so both are shown and nothing is overwritten unseen
+    await two.locator('.clash pre', { hasText: 'First' }).waitFor();
+    await two.click('.clash button:text-is("Save mine")');
+    await two.locator('article', { hasText: 'First and more' }).waitFor();
+    assert.match(text('overfitting'), /First and more/);
   });
 
   test('a lost answer or a busy moment does not look like a clash or save twice', async t => {

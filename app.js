@@ -48,6 +48,7 @@ function keepDraft(slug, draft) {
 // ---- Signing in ----
 
 function showSignIn(message = '') {
+  leaveEditor();
   store.connect('', '');
   notes.clear(); pictures.clear();
   $('main').replaceChildren(); $('list').replaceChildren(); $('search').value = '';
@@ -153,11 +154,12 @@ function route() {
 }
 
 function show() {
+  leaveEditor();
   const [page, slug] = route();
   const note = notes.get(slug);
   $('app').dataset.page = page;
-  if (page === 'new') showEditor('', { title: '', subject: '', topic: '', head: [], body: TEMPLATE });
-  else if (page === 'edit' && !note?.cut && (note || readDraft(slug))) showEditor(slug, note);
+  if (page === 'new') openEditor('');
+  else if (page === 'edit' && !note?.cut && (note || readDraft(slug))) openEditor(slug);
   else if (note) showNote(note);
   else $('main').replaceChildren(backLink(), el('p', { className: 'quiet', textContent: page ? 'This note is not here.' : 'Choose a note from the list.' }));
 }
@@ -232,7 +234,47 @@ function showNote(note) {
 
 // ---- Editing a note ----
 
-function showEditor(slug, note) {
+const BLANK = { title: '', subject: '', topic: '', head: [], body: TEMPLATE };
+const saving = new Set(); // drafts this tab is sending to GitHub right now
+let leaveEditor = () => {};
+
+// A draft has one place on this device, so only one editor in this browser may use it at a time. The browser's own
+// lock guards that: it is held until the editor is left and its save has finished, or until another tab takes over.
+async function openEditor(slug) {
+  const key = draftKey(slug), left = new AbortController(), before = saves;
+  leaveEditor = () => left.abort();
+
+  const ask = async (options, waited) => {
+    let editor;
+    try {
+      return await navigator.locks.request(key, options, async lock => {
+        if (!lock) return 'busy';
+        if (waited && before === saves) { // another tab had it and may have saved a newer version
+          try { const library = await store.load(); if (!left.signal.aborted) take(library); } catch { /* a clash would show it later */ }
+        }
+        if (left.signal.aborted) return;
+        const note = slug ? notes.get(slug) : BLANK;
+        if (!note && !readDraft(slug)) { setTimeout(show); return; } // deleted while we waited
+        drawList();
+        await new Promise(release => { editor = showEditor(slug, note, key, left.signal, release); });
+      });
+    } catch (e) {
+      if (e.name !== 'AbortError') throw e;
+      editor?.takenOver();
+    }
+  };
+
+  if (await ask({ ifAvailable: true }) !== 'busy' || left.signal.aborted) return;
+  const mine = saving.has(key);
+  $('main').replaceChildren(backLink(), el('h1', { textContent: 'One moment' }),
+    el('p', { role: 'status', textContent: `${mine ? 'Your last edit is still being saved.' : 'This is being edited in another tab, or still being saved there.'} It opens here as soon as that is done.` }),
+    ...(mine ? [] : [el('button', { type: 'button', textContent: 'Edit here instead', onclick: () => ask({ steal: true }) })]));
+  ask({ signal: left.signal }, true);
+}
+
+function showEditor(slug, note, key, left, release) {
+  let taken = false;
+  left.addEventListener('abort', () => { if (!saving.has(key)) release(); });
   const draft = readDraft(slug) ?? { ...note };
   const status = el('p', { role: 'status' });
   const clash = el('section', { className: 'clash', hidden: true });
@@ -260,28 +302,41 @@ function showEditor(slug, note) {
     return box;
   };
 
-  const finish = (name, saved) => {
+  // `sent` is the draft as it was when the save began. Anything newer in its place stays.
+  const finish = (name, saved, sent) => {
     saves++;
     notes.set(name, parse({ slug: name, ...saved }));
-    dropDraft(slug);
-    location.replace(`#note/${encodeURIComponent(name)}`);
+    if (localStorage.getItem(key) === sent) localStorage.removeItem(key);
+    if (form.isConnected) return location.replace(`#note/${encodeURIComponent(name)}`);
+    drawList(); // the reader went elsewhere meanwhile, so leave them there
+    if (route()[0] === 'note') show();
   };
 
   async function save() {
     if (!draft.title.trim()) { say('Give the note a title first.', true); $('edit-title').focus(); return; }
-    const text = build(draft);
+    const text = build(draft), sent = localStorage.getItem(key);
     fields.disabled = true; clash.hidden = true; say('Saving…');
+    saving.add(key);
     try {
       const [name, sha] = slug ? [slug, await store.save(slug, text, draft.sha)] : await saveNew(draft.title, text);
-      finish(name, { text, sha });
+      finish(name, { text, sha }, sent);
     } catch (e) {
+      if (taken) return takenOver();
       fields.disabled = false;
       if (e.clash) showClash(e.theirs);
       else {
         say(`${e.message} ${KEPT}`, true);
         if (e.status === 401) status.append(' ', el('button', { type: 'button', className: 'plain', textContent: 'Sign in again', onclick: () => signOut() }));
       }
+    } finally {
+      saving.delete(key);
+      if (left.aborted) release();
     }
+  }
+
+  function takenOver() {
+    taken = fields.disabled = clash.hidden = true;
+    say('This is now being edited in another tab, so typing here is switched off.', true);
   }
 
   function showClash(theirs) {
@@ -293,7 +348,7 @@ function showEditor(slug, note) {
       el('div', { className: 'bar' },
         el('button', { type: 'button', textContent: 'Save mine', onclick: () => { draft.sha = theirs?.sha; keepDraft(slug, draft); save(); } }),
         ...(theirs ? [el('button', { type: 'button', className: 'plain', textContent: 'Keep the other version', onclick: () => {
-          if (confirm('Throw away your unsaved edit and keep the other version?')) finish(slug, theirs);
+          if (confirm('Throw away your unsaved edit and keep the other version?')) finish(slug, theirs, localStorage.getItem(key));
         } })] : [])));
     clash.hidden = false;
     clash.scrollIntoView({ block: 'start' });
@@ -313,6 +368,7 @@ function showEditor(slug, note) {
   const form = el('form', { id: 'editor', onsubmit: event => { event.preventDefault(); save(); } }, status, clash, fields);
   if (readDraft(slug)) say(KEPT);
   $('main').replaceChildren(backLink(), el('h1', { textContent: slug ? 'Edit note' : 'New note' }), form);
+  return { takenOver };
 }
 
 async function saveNew(title, text) {
