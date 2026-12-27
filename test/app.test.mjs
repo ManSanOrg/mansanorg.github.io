@@ -58,6 +58,11 @@ async function holdSaves(page) { // saves from this tab wait until the returned 
   await page.route('**/repos/**', async route => { if (route.request().method() === 'PUT') await held; await route.continue(); });
   return confirm;
 }
+async function holdLoad(page, late = route => route.continue()) { // the next load waits until the returned function is called
+  let answer; const held = new Promise(done => { answer = done; });
+  await page.route('**/graphql', async route => { await held; await late(route); }, { times: 1 });
+  return answer;
+}
 const comeBack = page => page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
 
 describe('app', { concurrency: 8 }, () => {
@@ -116,11 +121,13 @@ describe('app', { concurrency: 8 }, () => {
   test('keeping the other version, and a note deleted elsewhere', async t => {
     const { github, device, text } = await start(t);
     const page = await device();
-    page.on('dialog', d => d.accept());
+    const answers = ['dismiss', 'accept']; page.on('dialog', d => d[answers.shift()]());
     await signIn(page, github.url);
     await edit(page, 'Overfitting', 'Mine');
     github.libraries['me/notes'].files['notes/overfitting.md'] = note('Overfitting', 'Basics', 'Theirs');
     await save(page);
+    await page.click('text=Keep the other version'); // asks first, and "no" keeps the edit
+    assert.deepEqual(answers, ['accept']); assert.equal(await page.inputValue('#edit-body'), 'Mine');
     await page.click('text=Keep the other version');
     await page.locator('article', { hasText: 'Theirs' }).waitFor();
     await page.click('main a.button'); await page.fill('#edit-body', 'Mine again');
@@ -383,11 +390,160 @@ describe('app', { concurrency: 8 }, () => {
     confirm(); await one.locator('article', { hasText: 'First' }).waitFor();
     await two.reload();
     assert.equal(await two.inputValue('#edit-body'), 'First and more');
-    await save(two); // GitHub has "First" by now, so both are shown and nothing is overwritten unseen
-    await two.locator('.clash pre', { hasText: 'First' }).waitFor();
-    await two.click('.clash button:text-is("Save mine")');
+    await save(two); // GitHub has "First" by now: this device sent that itself, so it is no clash
     await two.locator('article', { hasText: 'First and more' }).waitFor();
     assert.match(text('overfitting'), /First and more/);
+  });
+
+  test('a tab that is still loading gives way when another tab takes over', async t => {
+    const { github, device } = await start(t);
+    const one = await device();
+    await signIn(one, github.url); await one.locator('#list a').first().waitFor();
+    const two = await one.device.newPage(); await two.goto(github.url);
+    await one.bringToFront(); await edit(one, 'Overfitting', 'First');
+    await two.bringToFront(); await open(two, 'Overfitting'); await two.click('main a.button'); await two.locator('main', { hasText: 'in another tab' }).waitFor();
+    const answer = await holdLoad(two), loading = two.waitForRequest('**/graphql');
+    await one.bringToFront(); await save(one); await loading; // tab two has its turn now, and fetches the saved version
+    await one.locator('article', { hasText: 'First' }).waitFor();
+    await one.click('main a.button'); await one.click('text=Edit here instead'); await one.fill('#edit-body', 'Second');
+    const late = two.waitForResponse('**/graphql'); answer(); await late;
+    await two.bringToFront(); await two.waitForTimeout(200);
+    assert.equal(await two.locator('#edit-body').count(), 0);
+    await one.bringToFront(); await save(one); await two.bringToFront(); // still waiting its turn
+    await two.waitForSelector('#edit-body');
+    assert.equal(await two.inputValue('#edit-body'), 'Second');
+  });
+
+  test('a tab that lost its note stays switched off when its save ends in a clash', async t => {
+    const { github, device } = await start(t);
+    const one = await device();
+    await signIn(one, github.url); await one.locator('#list a').first().waitFor();
+    const two = await one.device.newPage(); await two.goto(github.url);
+    await one.bringToFront();
+    const confirm = await holdSaves(one);
+    await edit(one, 'Overfitting', 'Mine'); await save(one);
+    await two.bringToFront(); await open(two, 'Overfitting'); await two.click('main a.button'); await two.click('text=Edit here instead'); await two.waitForSelector('#edit-body');
+    github.libraries['me/notes'].files['notes/overfitting.md'] = note('Overfitting', 'Basics', 'From the phone');
+    await one.bringToFront();
+    const looked = one.waitForResponse(r => r.request().method() === 'GET' && r.url().endsWith('overfitting.md')); confirm(); await looked;
+    await one.waitForTimeout(200);
+    await says(one, 'typing here is switched off');
+    assert.ok(await one.isDisabled('#edit-body')); assert.ok(await one.locator('.clash').isHidden());
+  });
+
+  test('text added after a lost answer goes into the same note', async t => {
+    const { github, device, text } = await start(t);
+    const page = await device();
+    await signIn(page, github.url);
+    const lose = () => page.route('**/repos/**', async route => { await route.fetch(); await route.abort(); }, { times: 1 });
+    await page.click('text=New note'); await page.fill('#edit-title', 'Lasso'); await page.fill('#edit-body', 'First');
+    await lose(); await save(page); await says(page, "Can't reach GitHub");
+    await page.fill('#edit-body', 'First, second');
+    await page.route('**/repos/**', route => route.abort(), { times: 1 }); await save(page); await says(page, "Can't reach GitHub"); // this one never arrives
+    await page.reload(); await page.fill('#edit-title', 'Lasso regression'); await page.fill('#edit-body', 'First, second, third'); await save(page);
+    await page.locator('article', { hasText: 'First, second, third' }).waitFor();
+    assert.deepEqual(Object.keys(github.libraries['me/notes'].files).filter(f => f.includes('lasso')), ['notes/lasso.md']);
+    assert.match(text('lasso'), /title: Lasso regression[\s\S]*First, second, third/);
+
+    await page.click('main a.button'); await page.fill('#edit-body', 'Fourth'); // the same with a note that exists already
+    await lose(); await save(page); await says(page, "Can't reach GitHub");
+    await page.fill('#edit-body', 'Fourth, fifth'); await save(page);
+    await page.locator('article', { hasText: 'Fourth, fifth' }).waitFor();
+  });
+
+  test('signing out in one tab signs out the others', async t => {
+    const { github, device } = await start(t);
+    const one = await device();
+    await signIn(one, github.url); await one.locator('#list a').first().waitFor();
+    const two = await one.device.newPage(); await two.goto(github.url);
+    await edit(two, 'Overfitting', 'Not saved yet');
+    await one.bringToFront(); await one.click('#signout');
+    await two.bringToFront(); await two.locator('#signin-message', { hasText: 'signed out in another tab. Unsaved edits kept on this device: 1' }).waitFor();
+    assert.equal(await two.locator('#list a, main *').count(), 0);
+    await comeBack(two); await two.waitForTimeout(200);
+    assert.ok(await two.isHidden('#app'));
+  });
+
+  test('a note that got too long elsewhere: a draft still opens, the cut text does not', async t => {
+    const { github, device } = await start(t);
+    const { files } = github.libraries['me/notes'], long = note('Overfitting', 'Basics', 'x '.repeat(300 * 1024));
+    const one = await device();
+    await signIn(one, github.url); await one.locator('#list a').first().waitFor();
+    const two = await one.device.newPage(); await two.goto(github.url);
+    await one.bringToFront(); await edit(one, 'Overfitting', 'My draft');
+    await two.bringToFront(); await open(two, 'Overfitting'); await two.click('main a.button'); await two.locator('main', { hasText: 'in another tab' }).waitFor();
+    files['notes/overfitting.md'] = long;
+    await one.bringToFront(); await one.goBack(); await one.reload();
+    await two.bringToFront(); await two.waitForSelector('#edit-body'); // the draft came along
+    assert.equal(await two.inputValue('#edit-body'), 'My draft');
+    await two.goBack(); await one.bringToFront(); await one.locator('main', { hasText: 'You have an unsaved edit' }).waitFor();
+    await one.click('text=Continue editing'); await one.waitForSelector('#edit-body');
+    assert.equal(await one.inputValue('#edit-body'), 'My draft');
+    await two.bringToFront(); await two.click('text=Continue editing'); await two.locator('main', { hasText: 'in another tab' }).waitFor();
+    await one.bringToFront(); one.once('dialog', d => d.accept()); await one.click('#editor button:text-is("Cancel")');
+    await two.bringToFront(); await two.locator('main', { hasText: 'Too long to edit here' }).waitFor(); // its turn, but only the cut text is left
+    assert.equal(await two.locator('#editor').count(), 0);
+  });
+
+  test('when GitHub asks to slow down, the key is not blamed', async t => {
+    const { github, device } = await start(t);
+    const page = await device();
+    await signIn(page, github.url);
+    await edit(page, 'Overfitting', 'Mine');
+    await page.route('**/repos/**', route => route.fulfill({ status: 403, json: { message: 'You have exceeded a secondary rate limit. Please wait a few minutes before you try again.' } }), { times: 1 });
+    await save(page); await says(page, 'slow down');
+    await page.route('**/graphql', route => route.fulfill({ json: { errors: [{ type: 'RATE_LIMITED', message: 'API rate limit exceeded for user ID 1.' }] } }), { times: 1 });
+    await comeBack(page); await page.locator('#list-message', { hasText: 'slow down' }).waitFor();
+  });
+
+  test('a list that was asked for before a save does not bring the old text back', async t => {
+    const { github, device } = await start(t);
+    const page = await device();
+    await signIn(page, github.url); await page.locator('#list a').first().waitFor();
+    let answer; const held = new Promise(done => { answer = done; });
+    await page.route('**/graphql', async route => { const old = await route.fetch(); await held; await route.fulfill({ response: old }); }, { times: 1 });
+    await comeBack(page);
+    await edit(page, 'Overfitting', 'New text'); await save(page); await page.locator('article', { hasText: 'New text' }).waitFor();
+    const late = page.waitForResponse('**/graphql'); answer(); await late; await page.waitForTimeout(200);
+    assert.match(await page.locator('article').innerText(), /New text/);
+  });
+
+  test('late answers from a library you left are ignored', async t => {
+    const { github, device } = await start(t);
+    const page = await device();
+    const friend = async () => assert.deepEqual([await page.locator('#list a span').allTextContents(), await page.textContent('#library'), await page.textContent('#list-message'), await page.evaluate(() => JSON.parse(localStorage.library).repo)],
+      [['Their note'], 'friend/library', 'Anyone can read this library. Make the repository private on GitHub.', 'friend/library']);
+    await page.goto(github.url);
+    let answer = await holdLoad(page);
+    await signIn(page, '', 'me/notes'); await signIn(page, '', 'friend/library'); await page.locator('#list a').first().waitFor(); // changed your mind while it was opening
+    const late = page.waitForResponse('**/graphql'); answer(); await late; await page.waitForTimeout(200);
+    await friend();
+    await page.click('#signout'); await signIn(page, '', 'me/notes'); await page.locator('#list a', { hasText: 'Recall' }).waitFor();
+    answer = await holdLoad(page, route => route.abort());
+    await comeBack(page); await page.click('#signout'); await signIn(page, '', 'friend/library'); await page.locator('#list a').first().waitFor();
+    const failed = page.waitForEvent('requestfailed'); answer(); await failed; await page.waitForTimeout(200);
+    await friend();
+  });
+
+  test('unusual notes show, and their links cannot replace the app', async t => {
+    const { github, device } = await start(t);
+    const { files } = github.libraries['me/notes'];
+    files['notes/drawing.md'] = note('Drawing', 'Basics', `<svg width="40" height="40"><a href="https://example.com/svg"><rect width="40" height="40"/></a></svg>
+      <svg width="40" height="40"><a xlink:href="https://example.com/old"><rect width="40" height="40"/></a></svg> [link](https://example.com/link) ![out](https://example.com/out.png)
+      <img src="../files/dot.gif" width="40" height="40" usemap="#user-content-map"><map name="map"><area shape="rect" coords="0,0,40,40" href="https://example.com/area"></map>`);
+    files['notes/deep.md'] = note('Deep', 'Basics', '>'.repeat(6000) + ' bottom');
+    const page = await device();
+    await page.device.route('https://example.com/**', route => route.fulfill({ body: 'elsewhere' }));
+    await signIn(page, github.url);
+    await open(page, 'Recall'); await open(page, 'Drawing');
+    await page.locator('article', { hasText: 'https://example.com/out.png not shown: it is on another website.' }).waitFor();
+    for (const link of ['svg a[href]', 'svg a:not([href])', 'p > a', 'img[usemap]']) {
+      const [popup] = await Promise.all([page.device.waitForEvent('page'), page.locator(`article ${link}`).first().click({ force: true })]);
+      await popup.waitForLoadState();
+      assert.equal(await popup.evaluate(() => window.opener), null); assert.ok(await page.isVisible('main h1:text-is("Drawing")'), link);
+      await popup.close();
+    }
+    await open(page, 'Deep'); await page.locator('article', { hasText: 'bottom' }).waitFor();
   });
 
   test('a lost answer or a busy moment does not look like a clash or save twice', async t => {

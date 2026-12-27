@@ -1,4 +1,4 @@
-import { openLibrary } from './store.js';
+import { openLibrary, versionOf } from './store.js';
 const { marked, DOMPurify, katex } = globalThis;
 
 const $ = id => document.getElementById(id);
@@ -59,15 +59,19 @@ function showSignIn(message = '') {
   notes.clear(); pictures.clear();
   $('main').replaceChildren(); $('list').replaceChildren(); $('search').value = '';
   $('app').hidden = true; $('signin').hidden = false;
-  $('signin-message').textContent = message;
+  const kept = draftSlugs().length;
+  $('signin-message').textContent = [message, kept && `Unsaved edits kept on this device: ${kept}. Sign in to get back to them.`].filter(Boolean).join(' ');
   $('repo').value = repo; $('key').value = '';
 }
 
 function signOut(message) {
   localStorage.removeItem('library');
-  const kept = draftSlugs().length;
-  showSignIn([message, kept && `Unsaved edits kept on this device: ${kept}. Sign in to get back to them.`].filter(Boolean).join(' '));
+  showSignIn(message);
 }
+
+window.addEventListener('storage', event => { // another tab changed something; `key` is null when all of it was cleared
+  if ((event.key ?? 'library') === 'library' && !event.newValue && !$('app').hidden) showSignIn('You signed out in another tab.');
+});
 
 function showApp() {
   $('signin').hidden = true; $('app').hidden = false;
@@ -163,13 +167,15 @@ function route() {
   try { return [page, decodeURIComponent(slug)]; } catch { return ['', '']; }
 }
 
+const canEdit = slug => readDraft(slug) || (notes.has(slug) && !notes.get(slug).cut); // saving a cut text would lose the rest
+
 function show() {
   leaveEditor();
   const [page, slug] = route();
   const note = notes.get(slug);
   $('app').dataset.page = page;
   if (page === 'new') openEditor('');
-  else if (page === 'edit' && !note?.cut && (note || readDraft(slug))) openEditor(slug);
+  else if (page === 'edit' && canEdit(slug)) openEditor(slug);
   else if (note) showNote(note);
   else $('main').replaceChildren(backLink(), el('p', { className: 'quiet', textContent: page ? 'This note is not here.' : 'Choose a note from the list.' }));
 }
@@ -205,7 +211,9 @@ function render(body) {
     const displayMode = node.dataset.formula === 'block';
     katex.render(node.textContent, node, { output: 'mathml', displayMode, throwOnError: false });
   }
-  for (const link of page.querySelectorAll('a[href]')) Object.assign(link, { target: '_blank', rel: 'noopener noreferrer' });
+  for (const link of page.querySelectorAll('a, area')) { // attributes, because links inside drawings have no such properties
+    link.setAttribute('target', '_blank'); link.setAttribute('rel', 'noopener noreferrer');
+  }
   for (const pre of page.querySelectorAll('pre')) pre.tabIndex = 0; // so the keyboard can scroll long lines
   for (const img of page.querySelectorAll('img')) {
     const src = img.getAttribute('src') ?? '';
@@ -232,14 +240,16 @@ async function loadPicture(src) {
 function showNote(note) {
   const where = [note.topic, note.mark].filter(Boolean).join(', ');
   const unsaved = readDraft(note.slug);
+  let page;
+  try { page = render(note.body); } catch { page = el('pre', { tabIndex: 0, textContent: note.body }); } // better plain than not at all
   $('main').replaceChildren(
     backLink(),
     el('div', { className: 'bar' }, el('span', { textContent: where }),
-      note.cut ? el('span', { className: 'warn', textContent: 'Too long to edit here' })
+      note.cut && !unsaved ? el('span', { className: 'warn', textContent: 'Too long to edit here' })
         : el('a', { className: 'button', href: editLink(note.slug), textContent: unsaved ? 'Continue editing' : 'Edit' })),
     ...(unsaved ? [el('p', { className: 'warn', textContent: 'You have an unsaved edit of this note. Below is the last saved version.' })] : []),
     el('h1', { textContent: note.title }),
-    el('article', {}, render(note.body)));
+    el('article', {}, page));
 }
 
 // ---- Editing a note ----
@@ -255,22 +265,24 @@ async function openEditor(slug) {
   leaveEditor = () => left.abort();
 
   const ask = async (options, waited) => {
-    let editor;
+    let editor, lost;
     try {
       return await navigator.locks.request(key, options, async lock => {
         if (!lock) return 'busy';
         if (waited && before === saves) { // another tab had it and may have saved a newer version
           try { const loaded = await library.load(); if (!left.signal.aborted) take(loaded); } catch { /* a clash would show it later */ }
         }
-        if (left.signal.aborted) return;
+        if (left.signal.aborted || lost) return;
         const note = slug ? notes.get(slug) : BLANK;
-        if (!note && !readDraft(slug)) { setTimeout(show); return; } // deleted while we waited
+        if (slug && !canEdit(slug)) { setTimeout(show); return; } // deleted or too long by now
         drawList();
         await new Promise(release => { editor = showEditor(slug, note, key, left.signal, release); });
       });
     } catch (e) {
       if (e.name !== 'AbortError') throw e;
-      editor?.takenOver();
+      lost = true;
+      if (editor) editor.takenOver();
+      else if (!left.signal.aborted) ask({ signal: left.signal }, true); // taken while still loading, so wait again
     }
   };
 
@@ -329,11 +341,16 @@ function showEditor(slug, note, key, left, release) {
 
   async function save() {
     if (!draft.title.trim()) { say('Give the note a title first.', true); $('edit-title').focus(); return; }
-    const text = build(draft), sent = stored(key);
+    const text = build(draft), tried = draft.tried ?? [];
     fields.disabled = true; clash.hidden = true; say('Saving…');
     saving.add(key);
     try {
-      const [name, sha] = slug ? [slug, await home.save(slug, text, draft.sha)] : await saveNew(home, draft.title, text);
+      const version = await versionOf(text);
+      if (taken) return takenOver();
+      Object.assign(draft, { tried: [...new Set([...tried, version])], named: draft.named ?? draft.title }); // in case the answer gets lost
+      keepDraft(key, draft);
+      const sent = stored(key);
+      const [name, sha] = slug ? [slug, await home.save(slug, text, draft.sha, tried)] : await saveNew(home, draft.named, text, tried);
       finish(name, { text, sha }, sent);
     } catch (e) {
       if (taken) return takenOver();
@@ -386,13 +403,13 @@ function showEditor(slug, note, key, left, release) {
   return { takenOver };
 }
 
-async function saveNew(library, title, text) {
+async function saveNew(library, title, text, tried) {
   let base = title.normalize().toLowerCase().replace(/[^\p{L}\p{M}\p{N}]+/gu, '-').replace(/^-+|-+$/g, '');
   base = [...base].slice(0, 60).join('') || 'note';
   if (/^(con|prn|aux|nul|(com|lpt)[\d¹²³])$/.test(base)) base += '-note'; // Windows cannot store files with these names
   for (let n = 1; ; n++) {
     const slug = n > 1 ? `${base}-${n}` : base;
-    try { return [slug, await library.save(slug, text)]; } catch (e) { if (!e.clash) throw e; } // name taken by another note
+    try { return [slug, await library.save(slug, text, undefined, tried)]; } catch (e) { if (!e.clash) throw e; } // name taken by another note
   }
 }
 
