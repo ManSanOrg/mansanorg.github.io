@@ -10,7 +10,7 @@ const el = (tag, props = {}, ...kids) => {
 const PICTURES = { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp', avif: 'image/avif' };
 const TEMPLATE = '\n\n## When to use it\n\n\n\n## What goes wrong\n\n\n\n## Example\n\n```python\n\n```\n\n## Recall questions\n\n1. \n2. \n';
 
-let library = null, repo = '', notes = new Map(), pictures = new Map(), loadError = '', isPublic = false, saves = 0;
+let library = null, repo = '', notes = new Map(), fetched = new Map(), loadError = '', isPublic = false, saves = 0;
 
 // ---- Note files: a few "name: value" lines between --- marks, then the text ----
 
@@ -56,7 +56,7 @@ window.addEventListener('beforeunload', event => { if (unkept.size) event.preven
 function showSignIn(message = '') {
   leaveEditor();
   library = null;
-  notes.clear(); pictures.clear();
+  notes.clear(); fetched.clear();
   $('main').replaceChildren(); $('list').replaceChildren(); $('search').value = '';
   $('app').hidden = true; $('signin').hidden = false;
   const kept = draftSlugs().length;
@@ -211,6 +211,10 @@ function render(body) {
     const displayMode = node.dataset.formula === 'block';
     katex.render(node.textContent, node, { output: 'mathml', displayMode, throwOnError: false });
   }
+  for (const link of page.querySelectorAll('a[href]:not(svg a)')) {
+    const path = pathInLibrary(link.getAttribute('href'));
+    if (path.startsWith('files/')) link.replaceWith(...fileButton(path, link.textContent));
+  }
   for (const link of page.querySelectorAll('a, area')) { // attributes, because links inside drawings have no such properties
     link.setAttribute('target', '_blank'); link.setAttribute('rel', 'noopener noreferrer');
   }
@@ -223,18 +227,44 @@ function render(body) {
   return page;
 }
 
+const kind = path => path.split('.').pop().toLowerCase();
+const pathInLibrary = link => { // '' when it leads somewhere else
+  try {
+    const url = new URL(link, 'https://library/notes/');
+    return url.host === 'library' ? decodeURIComponent(url.pathname.slice(1)) : '';
+  } catch { return ''; }
+};
+
+function fetchFile(path) {
+  if (!fetched.has(path)) {
+    const type = PICTURES[kind(path)] ?? (kind(path) === 'pdf' ? 'application/pdf' : 'application/octet-stream');
+    const loading = library.file(path).then(data => URL.createObjectURL(new Blob([data], { type })));
+    loading.catch(() => fetched.delete(path));
+    fetched.set(path, loading);
+  }
+  return fetched.get(path);
+}
+
 async function loadPicture(src) {
   if (src.startsWith('data:image/')) return src;
-  if (/^([a-z]+:|\/\/)/i.test(src)) throw new Error('it is on another website.');
-  const path = decodeURIComponent(new URL(src, 'https://library/notes/').pathname.slice(1));
-  const type = PICTURES[path.split('.').pop().toLowerCase()];
-  if (!type) throw new Error('this kind of picture is not supported.');
-  if (!pictures.has(path)) {
-    const loading = library.file(path).then(data => URL.createObjectURL(new Blob([data], { type })));
-    loading.catch(() => pictures.delete(path));
-    pictures.set(path, loading);
-  }
-  return pictures.get(path);
+  const path = pathInLibrary(src);
+  if (!path) throw new Error('it is on another website.');
+  if (!PICTURES[kind(path)]) throw new Error('this kind of picture is not supported.');
+  return fetchFile(path);
+}
+
+// Attached files are only ever downloaded. A web page or drawing opened inside the app could read the key.
+function fileButton(path, name) {
+  const status = el('small', { role: 'status' });
+  const button = el('button', { type: 'button', className: 'file', textContent: name || path, onclick: async () => {
+    button.disabled = true; status.className = 'quiet'; status.textContent = ' Getting it…';
+    try {
+      el('a', { href: await fetchFile(path), download: path.split('/').pop() }).click();
+      status.textContent = '';
+    } catch (e) { status.className = 'warn'; status.textContent = ` Not downloaded: ${e.message}`; }
+    button.disabled = false;
+  } });
+  return [button, status];
 }
 
 function showNote(note) {
@@ -250,6 +280,43 @@ function showNote(note) {
     ...(unsaved ? [el('p', { className: 'warn', textContent: 'You have an unsaved edit of this note. Below is the last saved version.' })] : []),
     el('h1', { textContent: note.title }),
     el('article', {}, page));
+}
+
+// ---- Adding files ----
+
+const picker = (textContent, multiple, use) => {
+  const input = el('input', { type: 'file', hidden: true, multiple, onchange: () => { const files = [...input.files]; input.value = ''; if (files.length) use(files); } });
+  return [el('button', { type: 'button', className: 'plain', textContent, onclick: () => input.click() }), input];
+};
+
+// Sends one file to the library and returns the line that shows it in a note.
+async function attach(library, file, keepOriginal) {
+  if (!file.size) throw new Error('it is empty.');
+  const name = file.name.replace(/\.\w+$/, '');
+  const type = Object.keys(PICTURES).find(k => PICTURES[k] === file.type) ?? /\.(\w+)$/.exec(file.name)?.[1].toLowerCase();
+  const data = type === 'jpg' && !keepOriginal ? await shrink(file) : file;
+  const size = Math.round(data.size / 1e6);
+  if (size > 100) throw new Error(`it is ${size} MB, and GitHub takes 100 MB at most.`);
+  // shortcut: over 25 MB it only asks, set a firm limit once bigger files have been tried on a phone
+  if (size > 25 && !confirm(`${file.name} is ${size} MB. Over 25 MB it may fail, and it fills the library fast. Try anyway?`)) throw new Error('it is over 25 MB.');
+  const path = await library.add(fileName(name) + (type ? `.${type}` : ''), data);
+  const label = name.replace(/[\\[\]`*_<>$~\s]+/g, ' ').trim() || 'file'; // signs that mean something in a note
+  return PICTURES[type] ? `![${label}](../${path})` : `[${label}${type ? `.${type}` : ''}](../${path})`;
+}
+
+async function shrink(photo) {
+  if (photo.size < 1e6) return photo;
+  try {
+    const picture = await createImageBitmap(photo);
+    const scale = Math.min(1, 3200 / Math.max(picture.width, picture.height));
+    const canvas = el('canvas', { width: Math.round(picture.width * scale), height: Math.round(picture.height * scale) });
+    const pen = canvas.getContext('2d');
+    pen.imageSmoothingQuality = 'high';
+    pen.drawImage(picture, 0, 0, canvas.width, canvas.height);
+    picture.close();
+    const small = await new Promise(done => canvas.toBlob(done, 'image/jpeg', 0.85));
+    return small?.size < photo.size ? small : photo;
+  } catch { return photo; } // damaged, or too big for this device: the original is better than nothing
 }
 
 // ---- Editing a note ----
@@ -305,13 +372,13 @@ function showEditor(slug, note, key, left, release) {
   const say = (text, bad) => { status.textContent = text; status.className = bad ? 'warn' : 'quiet'; };
   const KEPT = 'Not saved yet. Your edit is kept on this device.';
 
+  const changed = () => {
+    if (keepDraft(key, draft)) say(KEPT); else say('This device has no room to keep drafts. Save before you close this page.', true);
+    if (home === library) drawList();
+  };
   const field = (name, label, props = {}) => {
     const input = el(name === 'body' ? 'textarea' : 'input', { id: `edit-${name}`, value: draft[name], ...props });
-    input.addEventListener('input', () => {
-      draft[name] = input.value;
-      if (keepDraft(key, draft)) say(KEPT); else say('This device has no room to keep drafts. Save before you close this page.', true);
-      drawList();
-    });
+    input.addEventListener('input', () => { draft[name] = input.value; changed(); });
     return el('div', { className: name }, el('label', { htmlFor: input.id, textContent: label }), input);
   };
   const choices = name => {
@@ -325,7 +392,7 @@ function showEditor(slug, note, key, left, release) {
     return box;
   };
 
-  // `sent` is the draft as it was when the save began. Anything newer in its place stays.
+  // `sent` is the draft as it was when the save began. Anything newer in its place stays. No `saved` means deleted.
   const finish = (name, saved, sent) => {
     if (stored(key) === sent) dropDraft(key);
     if (home !== library) { // signed out meanwhile, and maybe back in
@@ -333,18 +400,35 @@ function showEditor(slug, note, key, left, release) {
       return;
     }
     saves++;
-    notes.set(name, parse({ slug: name, ...saved }));
-    if (form.isConnected) return location.replace(`#note/${encodeURIComponent(name)}`);
+    if (saved) notes.set(name, parse({ slug: name, ...saved })); else notes.delete(name);
+    if (form.isConnected) return location.replace(saved ? `#note/${encodeURIComponent(name)}` : '#');
     drawList(); // the reader went elsewhere meanwhile, so leave them there
     if (route()[0] === 'note') show();
   };
 
-  async function save() {
+  // For anything that talks to GitHub: the editor is switched off, and the draft stays with this tab, until it is over.
+  async function busy(words, job) {
+    fields.disabled = clash.hidden = true; say(words);
+    saving.add(key);
+    try { await job(); } catch (e) {
+      if (taken) return takenOver();
+      fields.disabled = false;
+      if (e.clash) showClash(e.theirs);
+      else {
+        say(`${e.message} ${stored(key) ? KEPT : ''}`, true);
+        if (e.status === 401) status.append(' ', el('button', { type: 'button', className: 'plain', textContent: 'Sign in again', onclick: () => signOut() }));
+        if (e.changed && home === library) refresh();
+      }
+    } finally {
+      saving.delete(key);
+      if (left.aborted) release();
+    }
+  }
+
+  function save() {
     if (!draft.title.trim()) { say('Give the note a title first.', true); $('edit-title').focus(); return; }
     const text = build(draft), tried = draft.tried ?? [];
-    fields.disabled = true; clash.hidden = true; say('Saving…');
-    saving.add(key);
-    try {
+    return busy('Saving…', async () => {
       const version = await versionOf(text);
       if (taken) return takenOver();
       Object.assign(draft, { tried: [...new Set([...tried, version])], named: draft.named ?? draft.title }); // in case the answer gets lost
@@ -352,19 +436,54 @@ function showEditor(slug, note, key, left, release) {
       const sent = stored(key);
       const [name, sha] = slug ? [slug, await home.save(slug, text, draft.sha, tried)] : await saveNew(home, draft.named, text, tried);
       finish(name, { text, sha }, sent);
-    } catch (e) {
-      if (taken) return takenOver();
-      fields.disabled = false;
-      if (e.clash) showClash(e.theirs);
-      else {
-        say(`${e.message} ${KEPT}`, true);
-        if (e.status === 401) status.append(' ', el('button', { type: 'button', className: 'plain', textContent: 'Sign in again', onclick: () => signOut() }));
-      }
-    } finally {
-      saving.delete(key);
-      if (left.aborted) release();
-    }
+    });
   }
+
+  function remove() {
+    if (!confirm(`Delete "${note.title}" on all your devices? GitHub keeps the old version, so it can be brought back.`)) return;
+    busy('Deleting…', async () => {
+      const sent = stored(key);
+      await home.remove(slug, note.sha);
+      finish(slug, null, sent);
+    });
+  }
+
+  const addFiles = files => busy('', async () => {
+    const problems = [];
+    for (const file of files) {
+      say(`Adding ${file.name}…`);
+      try {
+        const line = await attach(home, file, original.checked);
+        if (!taken) insert(line);
+      } catch (e) {
+        if (e.status === 401) throw e;
+        problems.push(`${file.name} was not added: ${e.message}`);
+      }
+      if (taken) return takenOver();
+    }
+    if (problems.length) throw new Error(problems.join(' '));
+    fields.disabled = false; changed();
+  });
+
+  function insert(line) { // as its own paragraph, below the line with the cursor
+    const at = `${box.value}\n`.indexOf('\n', box.selectionEnd);
+    const above = box.value.slice(0, at), below = box.value.slice(at);
+    box.setRangeText((above.endsWith('\n\n') || !above ? '' : above.endsWith('\n') ? '\n' : '\n\n') + line + (/^\n[^\n]/.test(below) ? '\n' : ''), at, at, 'end');
+    draft.body = box.value; changed();
+  }
+
+  const startFrom = ([file]) => busy('', async () => { // a text file becomes a new note
+    const text = (await file.text()).replace(/\r\n?/g, '\n');
+    if (file.size > 5e5 || /[\0\uFFFD]/.test(text)) throw new Error(`${file.name} is ${file.size > 5e5 ? 'too long' : 'not plain text (UTF-8)'}, so it cannot become a note. You can add it to a note as a file.`);
+    if (taken) return takenOver();
+    fields.disabled = false;
+    if (stored(key) && !confirm('Replace what is in the editor now with this file?')) return say(KEPT);
+    const name = file.name.replace(/\.\w+$/, ''), { title, subject, topic, head, body } = parse({ slug: name, text });
+    const heading = title === name && /^# +(.+)\n*/.exec(body);
+    Object.assign(draft, { title: heading ? heading[1].replace(/[*_`]/g, '').trim() : title, subject, topic, head, body: heading ? body.slice(heading[0].length) : body });
+    for (const name of [...FIELDS, 'body']) fields.querySelector(`#edit-${name}`).value = draft[name];
+    changed();
+  });
 
   function takenOver() {
     taken = fields.disabled = clash.hidden = true;
@@ -386,27 +505,37 @@ function showEditor(slug, note, key, left, release) {
     clash.scrollIntoView({ block: 'start' });
   }
 
+  const body = field('body', 'Note', { rows: 22 }), box = body.querySelector('textarea');
+  const original = el('input', { type: 'checkbox' });
   fields.append(
+    ...(slug ? [] : picker('Start from a .md file', false, startFrom)),
     field('title', 'Title'),
     el('div', { className: 'pair' }, withChoices('subject', 'Subject'), withChoices('topic', 'Topic')),
-    field('body', 'Note', { rows: 22 }),
+    body,
+    el('div', { className: 'bar' }, ...picker('Add pictures or files', true, addFiles), el('label', {}, original, ' Keep original photos')),
     el('div', { className: 'bar' },
       el('button', { textContent: 'Save' }),
       el('button', { type: 'button', className: 'plain', textContent: 'Cancel', onclick: () => {
         if (stored(key) && !confirm('Throw away this unsaved edit?')) return;
         dropDraft(key);
         location.hash = notes.has(slug) ? `note/${encodeURIComponent(slug)}` : '';
-      } })));
+      } }),
+      ...(slug && note ? [el('button', { type: 'button', className: 'plain delete', textContent: 'Delete note', onclick: remove })] : [])));
   const form = el('form', { id: 'editor', onsubmit: event => { event.preventDefault(); save(); } }, status, clash, fields);
   if (readDraft(slug)) say(KEPT);
   $('main').replaceChildren(backLink(), el('h1', { textContent: slug ? 'Edit note' : 'New note' }), form);
   return { takenOver };
 }
 
-async function saveNew(library, title, text, tried) {
+function fileName(title) {
   let base = title.normalize().toLowerCase().replace(/[^\p{L}\p{M}\p{N}]+/gu, '-').replace(/^-+|-+$/g, '');
   base = [...base].slice(0, 60).join('') || 'note';
   if (/^(con|prn|aux|nul|(com|lpt)[\d¹²³])$/.test(base)) base += '-note'; // Windows cannot store files with these names
+  return base;
+}
+
+async function saveNew(library, title, text, tried) {
+  const base = fileName(title);
   for (let n = 1; ; n++) {
     const slug = n > 1 ? `${base}-${n}` : base;
     try { return [slug, await library.save(slug, text, undefined, tried)]; } catch (e) { if (!e.clash) throw e; } // name taken by another note

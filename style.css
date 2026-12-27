@@ -19,16 +19,20 @@ button, .button {
   background: var(--mint); color: var(--mintink); font: inherit; font-weight: 600; text-decoration: none; white-space: nowrap; cursor: pointer;
 }
 button.plain { background: none; color: var(--mint); padding: 8px 4px; text-decoration: underline; }
+button.file { background: var(--field); color: var(--mint); border: 1px solid var(--line); white-space: normal; overflow-wrap: anywhere; text-align: start; }
+button.delete { color: var(--coral); margin-inline-start: auto; }
 button:disabled { opacity: .5; cursor: default; }
 input, textarea {
   width: 100%; min-height: 44px; padding: 10px 12px; border: 1px solid var(--line); border-radius: var(--round);
   background: var(--field); color: var(--ink); font: inherit;
 }
 textarea { font: 16px/1.5 Consolas, ui-monospace, monospace; resize: vertical; }
+input[type=checkbox] { width: 20px; min-height: 20px; margin: 0; accent-color: var(--mint); vertical-align: middle; }
 label { display: block; margin: 14px 0 4px; font-weight: 600; font-size: 14px; }
 fieldset { border: 0; margin: 0; padding: 0; }
 .pair { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
-fieldset > .bar { justify-content: flex-start; margin-top: 16px; }
+fieldset > .bar { justify-content: flex-start; flex-wrap: wrap; margin-top: 16px; }
+fieldset > .bar label { margin: 0; min-height: 44px; display: flex; align-items: center; gap: 8px; }
 
 #signin { max-width: 400px; margin: 12vh auto 0; padding: 0 20px; }
 #signin h1 { margin: 0; }
@@ -68,6 +72,7 @@ math { font-size: 1.12em; }
 [data-formula=block] { display: block; overflow-x: auto; overflow-y: hidden; padding: 10px 0; }
 article :is(p, ul, ol, blockquote):has([data-formula=inline]) { overflow-x: auto; overflow-y: hidden; } /* scroll a long formula, not the page */
 
+#editor > [role=status] { position: sticky; top: 0; z-index: 1; margin: 0; padding: 8px 0; background: var(--bg); } /* the buttons are far below it */
 .clash { border: 1px solid var(--coral); border-radius: var(--round); padding: 4px 18px 14px; margin-bottom: 18px; }
 .clash h2 { font-size: 20px; margin: 14px 0 0; }
 .clash pre { max-height: 320px; overflow: auto; white-space: pre-wrap; }

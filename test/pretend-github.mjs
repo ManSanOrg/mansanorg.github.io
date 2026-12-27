@@ -54,6 +54,12 @@ export async function pretendGitHub({ libraries, keys, port = 0 }) {
     if (!key.write) return send(403, { message: 'Resource not accessible by personal access token' });
     if (state.busyNextSave) { state.busyNextSave = false; return send(409, { message: 'is at abc but expected def' }); }
     const now = files[path] && shaOf(files[path]);
+    if (req.method === 'DELETE') {
+      if (!now) return send(404, { message: 'Not Found' });
+      if (body.sha !== now) return send(409, { message: `${path} does not match ${body.sha}` });
+      delete files[path];
+      return send(200, { content: null });
+    }
     if (now && !body.sha) return send(422, { message: 'Invalid request.\n\n"sha" wasn\'t supplied.' });
     if (body.sha && body.sha !== now) return send(409, { message: `${path} does not match ${body.sha}` });
     files[path] = Buffer.from(body.content, 'base64');

@@ -3,10 +3,11 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { after, before, describe, test } from 'node:test';
 import { chromium } from 'playwright-core';
-import { pretendGitHub } from './pretend-github.mjs';
+import { pretendGitHub, shaOf } from './pretend-github.mjs';
 
 const note = (title, topic, body, more = '') => Buffer.from(`---\ntitle: ${title}\nsubject: Machine learning\ntopic: ${topic}\n${more}---\n\n${body}\n`);
 const GIF = Buffer.from('R0lGODlhAQABAIAAAP8AAAAAACH5BAAAAAAALAAAAAABAAEAAAICRAEAOw==', 'base64');
+const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64');
 const EVIL = `Before
 <script>window.hacked = 'script'</script><img src="x" onerror="window.hacked='onerror'"><svg onload="window.hacked='svg'"></svg>
 <iframe srcdoc="<script>parent.hacked='frame'</script>"></iframe><a id="evil" href="javascript:window.hacked='link'">click me</a>
@@ -52,6 +53,7 @@ async function signIn(page, url, repo = 'me/notes', key = 'good') {
 const open = async (page, title) => { await page.locator('#list a', { hasText: title }).click(); await page.locator('main h1', { hasText: title }).waitFor(); };
 const edit = async (page, title, body) => { await open(page, title); await page.click('main a.button'); await page.fill('#edit-body', body); };
 const save = page => page.click('#editor button:text-is("Save")');
+const addFiles = (page, ...files) => page.locator('#editor input[type=file]').last().setInputFiles(files);
 const says = (page, words) => page.locator('#editor [role=status]', { hasText: words }).waitFor();
 async function holdSaves(page) { // saves from this tab wait until the returned function is called
   let confirm; const held = new Promise(done => { confirm = done; });
@@ -618,6 +620,165 @@ describe('app', { concurrency: 8 }, () => {
     assert.ok((await page.locator('article mfrac').boundingBox()).height > 20);
     assert.match(await page.locator('article').innerText(), /costs \$5 and \$10/);
     assert.ok(!(await page.locator('article').innerText()).includes('\\frac'));
+  });
+
+  test('files added on the phone open on the PC, unchanged', async t => {
+    const { github, device, text } = await start(t);
+    const [pc, phone] = [await device(), await device(PHONE)];
+    await signIn(pc, github.url); await signIn(phone, github.url);
+    await open(phone, 'Overfitting'); await phone.click('main a.button');
+    await phone.fill('#edit-body', 'First\nSecond\n\nLast');
+    await phone.evaluate(() => document.getElementById('edit-body').setSelectionRange(2, 2)); // the cursor is in "First"
+    const pdf = Buffer.from(Array.from({ length: 1_500_000 }, (_, i) => (i * 7919) % 256)); // over 1 MB, every byte value
+    await addFiles(phone, { name: 'My [final] report_v2.PDF', mimeType: 'application/pdf', buffer: pdf }, { name: 'dot.gif', mimeType: 'image/gif', buffer: GIF },
+      { name: 'nothing.txt', mimeType: 'text/plain', buffer: Buffer.alloc(0) }, { name: 'صورة', mimeType: 'image/png', buffer: PNG });
+    await says(phone, 'nothing.txt was not added: it is empty');
+    const at = (name, data) => name.replace('*', shaOf(data).slice(0, 8));
+    const [report, dot, arabic] = [at('my-final-report-v2-*.pdf', pdf), at('dot-*.gif', GIF), at('صورة-*.png', PNG)];
+    assert.equal(await phone.inputValue('#edit-body'), `First\n\n[My final report v2.pdf](../files/${report})\n\n![dot](../files/${dot})\n\n![صورة](../files/${arabic})\n\nSecond\n\nLast`);
+    await save(phone); await phone.locator('article button.file').waitFor();
+    assert.match(text('overfitting'), /My final report/);
+    await comeBack(pc); await open(pc, 'Overfitting'); await pc.locator('article button.file').waitFor();
+    await pc.waitForFunction(() => [...document.querySelectorAll('article img')].map(i => i.naturalWidth).join() === '1,1');
+    const [got] = await Promise.all([pc.waitForEvent('download'), pc.click('article button.file')]);
+    assert.equal(got.suggestedFilename(), report);
+    assert.ok(readFileSync(await got.path()).equals(pdf));
+  });
+
+  test('an attached web page or drawing is only downloaded, so it cannot read the key', async t => {
+    const { github, device } = await start(t);
+    const page = await device();
+    await signIn(page, github.url); await open(page, 'Overfitting'); await page.click('main a.button');
+    const thief = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"><script>localStorage.stolen = localStorage.library</script></svg>');
+    await addFiles(page, { name: 'thief.html', mimeType: 'text/html', buffer: thief }, { name: 'thief.svg', mimeType: 'image/svg+xml', buffer: thief });
+    await says(page, 'Not saved yet'); await save(page);
+    await page.locator('article button.file').nth(1).waitFor();
+    assert.equal(await page.locator('article a, article img[src*=thief]').count(), 0);
+    for (const n of [0, 1]) {
+      const [got] = await Promise.all([page.waitForEvent('download'), page.locator('article button.file').nth(n).click({ modifiers: ['Control'] })]);
+      assert.match(got.suggestedFilename(), /^thief-\w{8}\.(html|svg)$/);
+      assert.equal(await page.evaluate(url => fetch(url).then(r => r.blob(), () => ({ type: 'refused' })).then(b => b.type), got.url()), 'refused');
+    }
+    assert.deepEqual(page.device.pages().slice(1).map(p => p.url()).filter(url => !url.startsWith('edge:')), []); // Edge shows its own Downloads list
+    assert.equal(await page.evaluate(() => localStorage.stolen), undefined);
+  });
+
+  test('big photos shrink, the right way up; originals and other kinds stay as they are', async t => {
+    const { github, device } = await start(t);
+    const page = await device();
+    await signIn(page, github.url); await open(page, 'Overfitting'); await page.click('main a.button');
+    const draw = (type, width, height) => page.evaluate(async ([type, width, height]) => { // red on the left, then noise, so the file is over 1 MB
+      const c = document.createElement('canvas'); c.width = width; c.height = height;
+      const x = c.getContext('2d'), dots = x.createImageData(width, height);
+      for (let i = 0, n = 1; i < dots.data.length; i++) dots.data[i] = i % 4 === 3 ? 255 : (n = (n * 48271) % 2147483647) % 60;
+      x.putImageData(dots, 0, 0); x.fillStyle = 'red'; x.fillRect(0, 0, width / 4, height);
+      const blob = await new Promise(done => c.toBlob(done, type, 1));
+      return new Promise(done => { const r = new FileReader(); r.onload = () => done(r.result.split(',')[1]); r.readAsDataURL(blob); });
+    }, [type, width, height]).then(text => Buffer.from(text, 'base64'));
+    const plain = await draw('image/jpeg', 3600, 900), png = await draw('image/png', 1000, 800);
+    assert.ok(plain.length > 1e6 && png.length > 1e6);
+    // "turn me a quarter to the right", the way phones write it
+    const turned = Buffer.concat([plain.subarray(0, 2), Buffer.from('ffe100224578696600004d4d002a00000008000101120003000000010006000000000000', 'hex'), plain.subarray(2)]);
+    await addFiles(page, { name: 'turned.jfif', mimeType: 'image/jpeg', buffer: turned }, { name: 'table.png', mimeType: 'image/png', buffer: png });
+    await says(page, 'Not saved yet');
+    await page.check('#editor input[type=checkbox]');
+    await addFiles(page, { name: 'keep.jpg', mimeType: 'image/jpeg', buffer: turned });
+    await page.waitForFunction(() => document.getElementById('edit-body').value.includes('![keep]')); await says(page, 'Not saved yet');
+    const files = Object.fromEntries(Object.entries(github.libraries['me/notes'].files).map(([path, data]) => [path.replace(/^files\/|-\w{8}(?=\.)/g, ''), data]));
+    assert.ok(files['keep.jpg'].equals(turned)); assert.ok(files['table.png'].equals(png));
+    assert.ok(files['turned.jpg'].length < turned.length / 2);
+    await save(page);
+    const seen = await page.waitForFunction(() => {
+      const img = document.querySelector('article img[alt=turned]'); if (!img?.naturalWidth) return;
+      const c = document.createElement('canvas'); c.width = img.naturalWidth; c.height = img.naturalHeight;
+      const x = c.getContext('2d'); x.drawImage(img, 0, 0);
+      const red = (px, py) => x.getImageData(px, py, 1, 1).data[0] > 200;
+      return [c.width, c.height, red(400, 100), red(400, 3000)];
+    });
+    assert.deepEqual(await seen.jsonValue(), [800, 3200, true, false]); // the left side is now the top
+  });
+
+  test('a file that cannot be sent says why, and the text stays', async t => {
+    const { github, device, text } = await start(t);
+    const page = await device(); const { device: context } = page;
+    const asked = []; page.on('dialog', d => { asked.push(d.message()); d.dismiss(); });
+    await signIn(page, github.url); await edit(page, 'Overfitting', 'Typed');
+    const file = { name: 'a.csv', mimeType: 'text/csv', buffer: Buffer.from('1,2') };
+    await context.setOffline(true); await addFiles(page, file);
+    await says(page, "a.csv was not added: Can't reach GitHub"); await context.setOffline(false);
+    await page.route('**/contents/files/**', async route => { await route.fetch(); await route.abort(); }, { times: 1 }); // it arrives, but the answer does not
+    await addFiles(page, file); await says(page, "Can't reach GitHub");
+    await page.evaluate(() => { // 26 MB is too much to send through the test's own channel
+      const input = document.querySelector('#editor input[type=file]'), list = new DataTransfer();
+      list.items.add(new File([new Uint8Array(26e6)], 'film.mp4')); input.files = list.files; input.dispatchEvent(new Event('change'));
+    });
+    await says(page, 'film.mp4 was not added: it is over 25 MB'); assert.match(asked[0], /film\.mp4 is 26 MB/);
+    await page.route('**/contents/files/**', route => (route.request().method() === 'PUT' ? route.fulfill({ status: 422, json: {} }) : route.continue()), { times: 1 });
+    await addFiles(page, { ...file, buffer: Buffer.from('new') }); await says(page, 'It may be too big');
+    assert.equal(await page.inputValue('#edit-body'), 'Typed');
+    github.busyNextSave = true; await addFiles(page, file);
+    await page.waitForFunction(() => document.getElementById('edit-body').value.includes('[a.csv]'));
+    assert.equal(Object.keys(github.libraries['me/notes'].files).filter(path => path.endsWith('.csv')).length, 1);
+    delete github.keys.good; await addFiles(page, file); await says(page, 'does not accept this key');
+    assert.ok(await page.isVisible('text=Sign in again')); assert.ok(!text('overfitting').includes('a.csv'));
+  });
+
+  test('leaving the page while a file is on its way does not lose it', async t => {
+    const { github, device } = await start(t);
+    const page = await device();
+    await signIn(page, github.url); await open(page, 'Overfitting'); await page.click('main a.button');
+    const confirm = await holdSaves(page);
+    await addFiles(page, { name: 'a.csv', mimeType: 'text/csv', buffer: Buffer.from('1,2') }); await says(page, 'Adding a.csv');
+    await page.evaluate(() => { location.hash = '#note/recall'; }); await page.locator('main h1', { hasText: 'Recall' }).waitFor();
+    confirm();
+    await page.locator('#list a', { hasText: 'Unsaved' }).click(); await page.click('text=Continue editing');
+    assert.match(await page.inputValue('#edit-body'), /^Learns the noise[^]*\[a\.csv\]\(\.\.\/files\/a-\w{8}\.csv\)$/);
+  });
+
+  test('a .md file becomes a note', async t => {
+    const { github, device, text } = await start(t);
+    const page = await device();
+    const answers = ['dismiss', 'accept']; page.on('dialog', d => d[answers.shift()]());
+    await signIn(page, github.url); await page.click('text=New note'); await page.waitForSelector('#editor');
+    const load = (name, words) => page.locator('#editor input[type=file]').first().setInputFiles({ name, mimeType: '', buffer: Buffer.from(words) });
+    await load('photo.md', 'PK\0\0'); await says(page, 'photo.md is not plain text');
+    await load('long.md', 'a'.repeat(500_001)); await says(page, 'long.md is too long');
+    await load('ridge notes.md', '# Ridge *regression*\r\n\r\nShrinks the weights.\r\n\r\n## Why\r\n');
+    await page.waitForFunction(() => document.getElementById('edit-title').value === 'Ridge regression');
+    await page.fill('#edit-topic', 'Regression');
+    const full = '---\ntitle: Lasso\nsubject: Machine learning\ntopic: Regression\nmark: rusty\n---\n\n# Not the title\n';
+    await load('lasso.md', full); // asks first, and "no" keeps what was there
+    assert.equal(await page.inputValue('#edit-title'), 'Ridge regression');
+    await save(page); await page.locator('article h2', { hasText: 'Why' }).waitFor();
+    assert.equal(text('ridge-regression'), '---\ntitle: Ridge regression\nsubject: \ntopic: Regression\n---\n\nShrinks the weights.\n\n## Why\n');
+    await page.evaluate(() => { location.hash = '#new'; }); await page.fill('#edit-title', 'x'); await load('lasso.md', full);
+    await page.waitForFunction(() => document.getElementById('edit-title').value === 'Lasso');
+    await save(page); await page.locator('article h1', { hasText: 'Not the title' }).waitFor();
+    assert.equal(text('lasso'), full);
+  });
+
+  test('deleting a note asks first, and never deletes a version you have not seen', async t => {
+    const { github, device, text } = await start(t);
+    const page = await device();
+    const answers = ['dismiss', 'accept', 'accept', 'accept']; page.on('dialog', d => d[answers.shift()]());
+    const remove = () => page.click('text=Delete note');
+    await signIn(page, github.url); await page.click('text=New note'); await page.waitForSelector('#editor');
+    assert.equal(await page.locator('text=Delete note').count(), 0);
+    await edit(page, 'Overfitting', 'Unsaved words'); await remove();
+    assert.ok(text('overfitting')); assert.equal(await page.inputValue('#edit-body'), 'Unsaved words');
+    github.libraries['me/notes'].files['notes/overfitting.md'] = note('Overfitting', 'Basics', 'Newer');
+    await remove(); await says(page, 'so it was not deleted'); await says(page, 'Your edit is kept');
+    assert.match(text('overfitting'), /Newer/);
+    await page.evaluate(() => { location.hash = '#note/overfitting'; }); await page.locator('article', { hasText: 'Newer' }).waitFor();
+    await page.click('main a.button'); await page.waitForSelector('#editor');
+    github.busyNextSave = true; await remove();
+    await page.waitForFunction(() => !location.hash.slice(1));
+    assert.equal(text('overfitting'), undefined);
+    assert.equal(await page.locator('#list a', { hasText: 'Overfitting' }).count(), 0);
+    await open(page, 'Recall'); await page.click('main a.button'); await page.waitForSelector('#editor');
+    await page.route('**/repos/**', async route => { await route.fetch(); await route.abort(); }, { times: 1 }); // deleted, but the answer gets lost
+    await remove(); await says(page, "Can't reach GitHub"); answers.push('accept'); await remove();
+    await page.waitForFunction(() => !location.hash.slice(1)); assert.equal(text('recall'), undefined);
   });
 
   test('a script hidden in a note does not run, and nothing can be sent elsewhere', async t => {

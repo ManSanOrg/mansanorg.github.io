@@ -1,7 +1,12 @@
 // The only file that talks to GitHub. Notes are notes/<slug>.md, pictures are files/<name>.
 const API = 'https://api.github.com';
 
-const encode = text => btoa(Array.from(new TextEncoder().encode(text), b => String.fromCharCode(b)).join(''));
+const encode = data => new Promise((done, fail) => { // the browser's own encoder, because it copes with big files
+  const reader = new FileReader();
+  reader.onload = () => done(reader.result.slice(reader.result.indexOf(',') + 1));
+  reader.onerror = () => fail(reader.error);
+  reader.readAsDataURL(new Blob([data]));
+});
 const decode = base64 => new TextDecoder().decode(Uint8Array.from(atob(base64.replace(/\s/g, '')), c => c.charCodeAt(0)));
 
 const LOAD = `query($owner: String!, $name: String!) {
@@ -14,9 +19,9 @@ const LOAD = `query($owner: String!, $name: String!) {
 }`;
 
 // GitHub names each version of a file by this hash of its content, so a version we sent can be recognised later.
-export async function versionOf(text) {
-  const bytes = new TextEncoder().encode(text);
-  const hash = await crypto.subtle.digest('SHA-1', await new Blob([`blob ${bytes.length}\0`, bytes]).arrayBuffer());
+export async function versionOf(data) {
+  const blob = new Blob([data]);
+  const hash = await crypto.subtle.digest('SHA-1', await new Blob([`blob ${blob.size}\0`, blob]).arrayBuffer());
   return Array.from(new Uint8Array(hash), b => b.toString(16).padStart(2, '0')).join('');
 }
 
@@ -62,23 +67,27 @@ export function openLibrary(repo, key) {
     };
   }
 
-  async function read(slug) {
-    let found;
-    try { found = await call(contents(`notes/${slug}.md`)); } catch (e) {
+  async function find(path) {
+    try { return await call(contents(path)); } catch (e) {
       if (e.status === 404) return null;
       throw e;
     }
-    if (found.encoding !== 'base64') throw new Error('The version on GitHub is too long to show here.'); // over 1 MB GitHub sends no text
-    return { text: decode(found.content), sha: found.sha };
+  }
+
+  async function read(slug) {
+    const found = await find(`notes/${slug}.md`);
+    if (found && found.encoding !== 'base64') throw new Error('The version on GitHub is too long to show here.'); // over 1 MB GitHub sends no text
+    return found && { text: decode(found.content), sha: found.sha };
   }
 
   // `sha` is the version the edit started from; leave it out for a new note. GitHub refuses the save if that
   // version is no longer the newest, so nothing is overwritten unseen: this throws { clash: true, theirs }.
   // `tried` lists versions sent earlier whose answer may have got lost. Finding one of those is not a clash.
   async function save(slug, text, sha, tried = []) {
+    const content = await encode(text);
     for (let attempt = 1; ; attempt++) {
       try {
-        const body = JSON.stringify({ message: `${sha ? 'Update' : 'Add'} ${slug}`, content: encode(text), sha });
+        const body = JSON.stringify({ message: `${sha ? 'Update' : 'Add'} ${slug}`, content, sha });
         return (await call(contents(`notes/${slug}.md`), { method: 'PUT', body })).content.sha;
       } catch (e) {
         if (![404, 409, 422].includes(e.status)) throw e;
@@ -91,7 +100,41 @@ export function openLibrary(repo, key) {
     }
   }
 
+  // Refused, like a save, when the note is no longer the version that was on the screen.
+  async function remove(slug, sha) {
+    for (let attempt = 1; ; attempt++) {
+      try {
+        await call(contents(`notes/${slug}.md`), { method: 'DELETE', body: JSON.stringify({ message: `Delete ${slug}`, sha }) });
+        return;
+      } catch (e) {
+        if (![404, 409, 422].includes(e.status)) throw e;
+        const theirs = await find(`notes/${slug}.md`);
+        if (!theirs) return; // already gone
+        if (theirs.sha !== sha) throw Object.assign(new Error('This note changed on another device, so it was not deleted. Go back and look at it first.'), { changed: true });
+        if (attempt === 3) throw e;
+      }
+    }
+  }
+
+  // The name gets a piece of the file's version, so sending a file twice is harmless and no file replaces another.
+  async function add(name, data) {
+    const version = await versionOf(data), content = await encode(data);
+    const path = `files/${name.replace(/(\.\w+)?$/, `-${version.slice(0, 8)}$1`)}`;
+    for (let attempt = 1; ; attempt++) {
+      try {
+        await call(contents(path), { method: 'PUT', seconds: 600, body: JSON.stringify({ message: `Add ${name}`, content }) });
+        return path;
+      } catch (e) {
+        if (e.status === 413) throw new Error('GitHub says it is too big.');
+        if (![409, 422].includes(e.status)) throw e;
+        if ((await find(path))?.sha === version) return path; // an earlier try did arrive
+        if (e.status === 422) throw new Error('GitHub refused it. It may be too big.');
+        if (attempt === 3) throw e;
+      }
+    }
+  }
+
   const file = path => call(contents(path), { headers: { Accept: 'application/vnd.github.raw+json' }, as: 'arrayBuffer', seconds: 300 });
 
-  return { load, save, file };
+  return { load, save, remove, add, file };
 }
