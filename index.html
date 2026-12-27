@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<!-- Second wall behind the sanitizer: only this site's own scripts run, and the page can only talk to GitHub. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob: data:; connect-src https://api.github.com; base-uri 'none'; form-action 'none'">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta name="theme-color" content="#0d0f12">
+<title>Learning notes</title>
+<link rel="icon" href="icon.svg">
+<link rel="stylesheet" href="style.css">
+<script defer src="vendor/marked.umd.js"></script>
+<script defer src="vendor/purify.min.js"></script>
+<script defer src="vendor/katex.min.js"></script>
+<script type="module" src="app.js"></script>
+</head>
+<body>
+<noscript>This app needs JavaScript.</noscript>
+<form id="signin" hidden>
+  <h1>Learning notes</h1>
+  <p id="signin-message" role="alert"></p>
+  <label for="repo">Notes repository</label>
+  <input id="repo" name="username" autocomplete="username" placeholder="owner/repository" autocapitalize="none" spellcheck="false" required>
+  <label for="key">Access key</label>
+  <input id="key" name="password" type="password" autocomplete="current-password" required>
+  <button>Open my notes</button>
+  <p class="quiet">The key stays in this browser and is only sent to GitHub.</p>
+</form>
+<div id="app" hidden>
+  <nav aria-label="Notes">
+    <div class="bar"><strong class="brand">Learning notes</strong><a class="button" href="#new">New note</a></div>
+    <input id="search" type="search" placeholder="Search notes" aria-label="Search notes">
+    <p id="list-message" role="status"></p>
+    <div id="list"></div>
+    <p class="quiet"><span id="library"></span> <button id="signout" class="plain" type="button">Sign out</button></p>
+  </nav>
+  <main id="main" tabindex="-1"></main>
+</div>
+</body>
+</html>

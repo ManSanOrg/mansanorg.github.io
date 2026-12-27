@@ -1,0 +1,337 @@
+import * as store from './store.js';
+const { marked, DOMPurify, katex } = globalThis;
+
+const $ = id => document.getElementById(id);
+const el = (tag, props = {}, ...kids) => {
+  const node = Object.assign(document.createElement(tag), props);
+  node.append(...kids);
+  return node;
+};
+const PICTURES = { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp', avif: 'image/avif' };
+const TEMPLATE = '\n\n## When to use it\n\n\n\n## What goes wrong\n\n\n\n## Example\n\n```python\n\n```\n\n## Recall questions\n\n1. \n2. \n';
+
+let repo = '', notes = new Map(), pictures = new Map(), loadError = '', isPublic = false, saves = 0;
+
+// ---- Note files: a few "name: value" lines between --- marks, then the text ----
+
+const FIELDS = ['title', 'subject', 'topic'];
+
+function parse({ slug, text, sha, cut }) {
+  const found = /^---\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/.exec(text);
+  const head = found ? found[1].split(/\r?\n/) : [];
+  const get = name => {
+    const value = head.find(line => line.startsWith(name + ':'))?.slice(name.length + 1).trim() ?? '';
+    try { return value.startsWith('"') ? String(JSON.parse(value)) : value; } catch { return value; }
+  };
+  return {
+    slug, sha, cut, head, body: text.slice(found?.[0].length ?? 0).replace(/^(?:[ \t]*\r?\n)+|\s+$/g, ''),
+    title: get('title') || slug, subject: get('subject'), topic: get('topic'), mark: get('mark'),
+  };
+}
+
+function build(note) {
+  const quote = v => (/[:#"'[\]{}]|^[-?!&*|>%@`]/.test(v) ? JSON.stringify(v) : v);
+  const others = note.head.filter(line => !FIELDS.some(name => line.startsWith(name + ':')));
+  return ['---', ...FIELDS.map(name => `${name}: ${quote(note[name].trim())}`), ...others, '---', '', note.body.replace(/^(?:[ \t]*\n)+|\s+$/g, ''), ''].join('\n');
+}
+
+// ---- Drafts: kept on this device until GitHub confirms the save ----
+
+const draftKey = slug => `draft:${repo}:${slug}`;
+const draftSlugs = () => Object.keys(localStorage).filter(k => k.startsWith(draftKey(''))).map(k => k.slice(draftKey('').length));
+const readDraft = slug => JSON.parse(localStorage.getItem(draftKey(slug)));
+const dropDraft = slug => localStorage.removeItem(draftKey(slug));
+function keepDraft(slug, draft) {
+  try { localStorage.setItem(draftKey(slug), JSON.stringify(draft)); return true; } catch { return false; }
+}
+
+// ---- Signing in ----
+
+function showSignIn(message = '') {
+  store.connect('', '');
+  notes.clear(); pictures.clear();
+  $('main').replaceChildren(); $('list').replaceChildren(); $('search').value = '';
+  $('app').hidden = true; $('signin').hidden = false;
+  $('signin-message').textContent = message;
+  $('repo').value = repo; $('key').value = '';
+}
+
+function signOut(message) {
+  localStorage.removeItem('library');
+  const kept = draftSlugs().length;
+  showSignIn([message, kept && `Unsaved edits kept on this device: ${kept}. Sign in to get back to them.`].filter(Boolean).join(' '));
+}
+
+function showApp() {
+  $('signin').hidden = true; $('app').hidden = false;
+  $('library').textContent = repo;
+  drawList(); show();
+}
+
+$('signin').addEventListener('submit', async event => {
+  event.preventDefault();
+  const name = /^(?:https?:\/\/)?(?:github\.com\/)?([\w-]+\/[\w.-]+?)(?:\.git)?\/?$/i.exec($('repo').value.trim())?.[1].toLowerCase();
+  const key = $('key').value.trim();
+  const say = text => { $('signin-message').textContent = text; };
+  if (!name) return say('Write the repository as owner/repository.');
+  if (!/^\w+$/.test(key)) return say('This does not look like a GitHub key. Copy it again without spaces.');
+  say('Opening…');
+  store.connect(name, key);
+  try { take(await store.load()); } catch (e) { return say(e.message); }
+  repo = name;
+  try { localStorage.setItem('library', JSON.stringify({ repo, key })); } catch { /* works until the page closes */ }
+  navigator.storage?.persist?.(); // ask the browser not to clear the key and drafts
+  showApp();
+});
+
+$('signout').addEventListener('click', () => signOut());
+
+// ---- Loading ----
+
+function take(library) {
+  notes = new Map(library.notes.map(n => [n.slug, parse(n)]));
+  isPublic = !library.isPrivate;
+  loadError = '';
+}
+
+async function refresh() {
+  const before = saves;
+  try {
+    const library = await store.load();
+    if (before !== saves) return; // a save finished meanwhile, so this answer is already old
+    take(library);
+  } catch (e) {
+    if (e.status === 401 && !$('editor')) return signOut(e.message);
+    loadError = e.message;
+  }
+  drawList();
+  if (!$('editor')) show();
+}
+
+document.addEventListener('visibilitychange', () => { if (!document.hidden && !$('app').hidden) refresh(); });
+
+// ---- List and search ----
+
+function drawList() {
+  const words = $('search').value.toLowerCase().split(/\s+/).filter(Boolean);
+  const drafts = new Set(draftSlugs());
+  const lost = [...drafts].filter(slug => !notes.has(slug)).map(slug => ({ ...readDraft(slug), slug, unsaved: true }));
+  const found = [...lost, ...notes.values()]
+    .filter(n => words.every(w => `${n.title} ${n.subject} ${n.topic} ${n.body}`.toLowerCase().includes(w)))
+    .sort((a, b) => a.subject.localeCompare(b.subject) || a.topic.localeCompare(b.topic) || a.title.localeCompare(b.title));
+
+  const list = [];
+  let subject, topic;
+  for (const n of found) {
+    if (n.subject !== subject) { list.push(el('h2', { textContent: n.subject || 'No subject' })); topic = undefined; }
+    if (n.topic !== topic) list.push(el('h3', { textContent: n.topic || 'No topic' }));
+    ({ subject, topic } = n);
+    const unsaved = drafts.has(n.slug);
+    const link = el('a', { href: n.unsaved ? editLink(n.slug) : `#note/${encodeURIComponent(n.slug)}` },
+      el('span', { textContent: n.title || 'New note' }),
+      el('small', { textContent: unsaved ? 'Unsaved' : n.mark, className: unsaved ? 'warn' : '' }));
+    if (route()[1] === n.slug) link.setAttribute('aria-current', 'page');
+    list.push(link);
+  }
+  $('list').replaceChildren(...list);
+
+  const message = loadError || (isPublic && 'Anyone can read this library. Make the repository private on GitHub.')
+    || (!found.length && (words.length ? 'No note matches.' : 'No notes yet. Add your first one.')) || '';
+  $('list-message').replaceChildren(message, ...(loadError ? [' ', el('button', { className: 'plain', textContent: 'Try again', onclick: refresh })] : []));
+  $('list-message').className = loadError || isPublic ? 'warn' : '';
+}
+
+$('search').addEventListener('input', drawList);
+
+// ---- Pages: #note/<slug>, #edit/<slug>, #new ----
+
+const editLink = slug => (slug ? `#edit/${encodeURIComponent(slug)}` : '#new');
+
+function route() {
+  const [page, slug = ''] = location.hash.slice(1).split('/');
+  try { return [page, decodeURIComponent(slug)]; } catch { return ['', '']; }
+}
+
+function show() {
+  const [page, slug] = route();
+  const note = notes.get(slug);
+  $('app').dataset.page = page;
+  if (page === 'new') showEditor('', { title: '', subject: '', topic: '', head: [], body: TEMPLATE });
+  else if (page === 'edit' && !note?.cut && (note || readDraft(slug))) showEditor(slug, note);
+  else if (note) showNote(note);
+  else $('main').replaceChildren(backLink(), el('p', { className: 'quiet', textContent: page ? 'This note is not here.' : 'Choose a note from the list.' }));
+}
+
+window.addEventListener('hashchange', () => {
+  if ($('app').hidden) return;
+  drawList(); show();
+  $('main').focus({ preventScroll: true }); scrollTo(0, 0);
+});
+
+const backLink = () => el('a', { className: 'back', href: '#', textContent: '‹ All notes' });
+
+// ---- Reading a note ----
+
+const escape = text => text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+const formula = (name, level, sign, rule) => ({
+  name, level,
+  start: src => { const at = src.indexOf(sign); return at < 0 ? undefined : at; },
+  tokenizer: src => { const found = rule.exec(src); return found ? { type: name, raw: found[0], tex: found[1] } : undefined; },
+  renderer: token => `<span data-formula="${level}">${escape(token.tex)}</span>`,
+});
+marked.use({ extensions: [
+  formula('formulaBlock', 'block', '$$', /^\$\$([\s\S]+?)\$\$[ \t]*(?:\n|$)/),
+  formula('formulaInline', 'inline', '$', /^\$(?!\s)([^$\n]*[^$\s])\$(?!\d)/), // "$5 and $10" stays text
+] });
+
+function render(body) {
+  const page = DOMPurify.sanitize(marked.parse(body), {
+    RETURN_DOM_FRAGMENT: true, SANITIZE_NAMED_PROPS: true,
+    FORBID_TAGS: ['style', 'form', 'button', 'textarea', 'select'], FORBID_ATTR: ['style', 'srcset'],
+  });
+  for (const node of page.querySelectorAll('[data-formula]')) {
+    const displayMode = node.dataset.formula === 'block';
+    katex.render(node.textContent, node, { output: 'mathml', displayMode, throwOnError: false });
+  }
+  for (const link of page.querySelectorAll('a[href]')) Object.assign(link, { target: '_blank', rel: 'noopener noreferrer' });
+  for (const pre of page.querySelectorAll('pre')) pre.tabIndex = 0; // so the keyboard can scroll long lines
+  for (const img of page.querySelectorAll('img')) {
+    const src = img.getAttribute('src') ?? '';
+    img.removeAttribute('src');
+    loadPicture(src).then(url => { img.src = url; }, e => img.replaceWith(el('em', { className: 'warn', textContent: `Picture ${src} not shown: ${e.message}` })));
+  }
+  return page;
+}
+
+async function loadPicture(src) {
+  if (src.startsWith('data:image/')) return src;
+  if (/^([a-z]+:|\/\/)/i.test(src)) throw new Error('it is on another website.');
+  const path = decodeURIComponent(new URL(src, 'https://library/notes/').pathname.slice(1));
+  const type = PICTURES[path.split('.').pop().toLowerCase()];
+  if (!type) throw new Error('this kind of picture is not supported.');
+  if (!pictures.has(path)) {
+    const loading = store.file(path).then(data => URL.createObjectURL(new Blob([data], { type })));
+    loading.catch(() => pictures.delete(path));
+    pictures.set(path, loading);
+  }
+  return pictures.get(path);
+}
+
+function showNote(note) {
+  const where = [note.topic, note.mark].filter(Boolean).join(', ');
+  const unsaved = readDraft(note.slug);
+  $('main').replaceChildren(
+    backLink(),
+    el('div', { className: 'bar' }, el('span', { textContent: where }),
+      note.cut ? el('span', { className: 'warn', textContent: 'Too long to edit here' })
+        : el('a', { className: 'button', href: editLink(note.slug), textContent: unsaved ? 'Continue editing' : 'Edit' })),
+    ...(unsaved ? [el('p', { className: 'warn', textContent: 'You have an unsaved edit of this note. Below is the last saved version.' })] : []),
+    el('h1', { textContent: note.title }),
+    el('article', {}, render(note.body)));
+}
+
+// ---- Editing a note ----
+
+function showEditor(slug, note) {
+  const draft = readDraft(slug) ?? { ...note };
+  const status = el('p', { role: 'status' });
+  const clash = el('section', { className: 'clash', hidden: true });
+  const fields = el('fieldset');
+  const say = (text, bad) => { status.textContent = text; status.className = bad ? 'warn' : 'quiet'; };
+  const KEPT = 'Not saved yet. Your edit is kept on this device.';
+
+  const field = (name, label, props = {}) => {
+    const input = el(name === 'body' ? 'textarea' : 'input', { id: `edit-${name}`, value: draft[name], ...props });
+    input.addEventListener('input', () => {
+      draft[name] = input.value;
+      if (keepDraft(slug, draft)) say(KEPT); else say('This device cannot keep drafts. Save before you leave this page.', true);
+      drawList();
+    });
+    return el('div', { className: name }, el('label', { htmlFor: input.id, textContent: label }), input);
+  };
+  const choices = name => {
+    const list = el('datalist', { id: `known-${name}` }, ...[...new Set([...notes.values()].map(n => n[name]))].filter(Boolean).map(value => el('option', { value })));
+    return list;
+  };
+  const withChoices = (name, label) => {
+    const box = field(name, label);
+    box.querySelector('input').setAttribute('list', `known-${name}`);
+    box.append(choices(name));
+    return box;
+  };
+
+  const finish = (name, saved) => {
+    saves++;
+    notes.set(name, parse({ slug: name, ...saved }));
+    dropDraft(slug);
+    location.replace(`#note/${encodeURIComponent(name)}`);
+  };
+
+  async function save() {
+    if (!draft.title.trim()) { say('Give the note a title first.', true); $('edit-title').focus(); return; }
+    const text = build(draft);
+    fields.disabled = true; clash.hidden = true; say('Saving…');
+    try {
+      const [name, sha] = slug ? [slug, await store.save(slug, text, draft.sha)] : await saveNew(draft.title, text);
+      finish(name, { text, sha });
+    } catch (e) {
+      fields.disabled = false;
+      if (e.clash) showClash(e.theirs);
+      else {
+        say(`${e.message} ${KEPT}`, true);
+        if (e.status === 401) status.append(' ', el('button', { type: 'button', className: 'plain', textContent: 'Sign in again', onclick: () => signOut() }));
+      }
+    }
+  }
+
+  function showClash(theirs) {
+    say(KEPT, true);
+    clash.replaceChildren(
+      el('h2', { textContent: theirs ? 'This note also changed on another device' : 'This note was deleted on another device' }),
+      el('p', { textContent: theirs ? 'Here is the other version. Yours is still in the editor below. Copy over anything you want to keep, then choose one.' : 'Your version is still in the editor below.' }),
+      ...(theirs ? [el('pre', { tabIndex: 0, textContent: theirs.text })] : []),
+      el('div', { className: 'bar' },
+        el('button', { type: 'button', textContent: 'Save mine', onclick: () => { draft.sha = theirs?.sha; keepDraft(slug, draft); save(); } }),
+        ...(theirs ? [el('button', { type: 'button', className: 'plain', textContent: 'Keep the other version', onclick: () => {
+          if (confirm('Throw away your unsaved edit and keep the other version?')) finish(slug, theirs);
+        } })] : [])));
+    clash.hidden = false;
+    clash.scrollIntoView({ block: 'start' });
+  }
+
+  fields.append(
+    field('title', 'Title'),
+    el('div', { className: 'pair' }, withChoices('subject', 'Subject'), withChoices('topic', 'Topic')),
+    field('body', 'Note', { rows: 22 }),
+    el('div', { className: 'bar' },
+      el('button', { textContent: 'Save' }),
+      el('button', { type: 'button', className: 'plain', textContent: 'Cancel', onclick: () => {
+        if (localStorage.getItem(draftKey(slug)) && !confirm('Throw away this unsaved edit?')) return;
+        dropDraft(slug);
+        location.hash = notes.has(slug) ? `note/${encodeURIComponent(slug)}` : '';
+      } })));
+  const form = el('form', { id: 'editor', onsubmit: event => { event.preventDefault(); save(); } }, status, clash, fields);
+  if (readDraft(slug)) say(KEPT);
+  $('main').replaceChildren(backLink(), el('h1', { textContent: slug ? 'Edit note' : 'New note' }), form);
+}
+
+async function saveNew(title, text) {
+  const base = title.toLowerCase().replace(/[^\p{L}\p{M}\p{N}]+/gu, '-').replace(/^-+|-+$/g, '').slice(0, 80) || 'note';
+  for (let n = 1; ; n++) {
+    const slug = n > 1 ? `${base}-${n}` : base;
+    if (notes.has(slug)) continue;
+    try { return [slug, await store.save(slug, text)]; } catch (e) { if (!e.clash) throw e; } // name taken on another device
+  }
+}
+
+// ---- Start ----
+
+const saved = JSON.parse(localStorage.getItem('library'));
+if (saved) {
+  repo = saved.repo;
+  store.connect(repo, saved.key);
+  $('list-message').textContent = 'Opening your notes…';
+  $('app').hidden = false;
+  $('library').textContent = repo;
+  refresh();
+} else showSignIn();
