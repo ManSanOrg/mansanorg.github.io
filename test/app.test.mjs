@@ -264,6 +264,8 @@ describe('app', { concurrency: 8 }, () => {
     await page.close({ runBeforeUnload: true });
     for (let i = 0; i < 40 && asked.length < 2; i++) await new Promise(done => setTimeout(done, 50));
     assert.deepEqual(asked, ['confirm', 'beforeunload']);
+    await page.device.setOffline(true); await addFiles(page, { name: 'a.csv', mimeType: 'text/csv', buffer: Buffer.from('1') });
+    await says(page, /a\.csv was not added.*no room to keep drafts/); await page.device.setOffline(false);
     await save(page); await page.locator('article', { hasText: 'No room for this' }).waitFor();
   });
 
@@ -764,10 +766,10 @@ describe('app', { concurrency: 8 }, () => {
     const remove = () => page.click('text=Delete note');
     await signIn(page, github.url); await page.click('text=New note'); await page.waitForSelector('#editor');
     assert.equal(await page.locator('text=Delete note').count(), 0);
-    await edit(page, 'Overfitting', 'Unsaved words'); await remove();
-    assert.ok(text('overfitting')); assert.equal(await page.inputValue('#edit-body'), 'Unsaved words');
+    await open(page, 'Overfitting'); await page.click('main a.button'); await page.waitForSelector('#editor'); await remove();
+    assert.ok(text('overfitting')); assert.ok(await page.isVisible('#editor'));
     github.libraries['me/notes'].files['notes/overfitting.md'] = note('Overfitting', 'Basics', 'Newer');
-    await remove(); await says(page, 'so it was not deleted'); await says(page, 'Your edit is kept');
+    await remove(); await says(page, 'so it was not deleted');
     assert.match(text('overfitting'), /Newer/);
     await page.evaluate(() => { location.hash = '#note/overfitting'; }); await page.locator('article', { hasText: 'Newer' }).waitFor();
     await page.click('main a.button'); await page.waitForSelector('#editor');
@@ -779,6 +781,57 @@ describe('app', { concurrency: 8 }, () => {
     await page.route('**/repos/**', async route => { await route.fetch(); await route.abort(); }, { times: 1 }); // deleted, but the answer gets lost
     await remove(); await says(page, "Can't reach GitHub"); answers.push('accept'); await remove();
     await page.waitForFunction(() => !location.hash.slice(1)); assert.equal(text('recall'), undefined);
+  });
+
+  test('deleting with an old unsaved edit refuses when the note changed meanwhile', async t => {
+    const { github, device, text } = await start(t);
+    const page = await device();
+    const asked = []; page.on('dialog', d => { asked.push(d.message()); d.accept(); });
+    await signIn(page, github.url); await edit(page, 'Overfitting', 'My unsaved words');
+    github.libraries['me/notes'].files['notes/overfitting.md'] = note('Overfitting', 'Basics', 'Newer');
+    await page.reload(); await page.waitForSelector('#editor'); // the app has loaded the newer version, but shows the old edit
+    await page.click('text=Delete note'); await says(page, 'so it was not deleted'); await says(page, 'Your edit is kept');
+    assert.match(asked[0], /Your unsaved edit can not/); assert.match(text('overfitting'), /Newer/);
+    assert.equal(await page.inputValue('#edit-body'), 'My unsaved words');
+    await page.click('#editor button:text-is("Cancel")'); await page.locator('article', { hasText: 'Newer' }).waitFor(); // what the message says to do works
+    await page.click('main a.button'); await page.waitForSelector('#editor');
+    await page.route('**/contents/notes/**', route => route.fulfill({ status: 404, json: {} }), { times: 2 }); // hidden, not gone
+    await page.click('text=Delete note'); await says(page, "can't find this");
+    assert.ok(text('overfitting')); assert.ok(!asked.at(-1).includes('unsaved'));
+    await page.click('text=Delete note'); await page.waitForFunction(() => !location.hash.slice(1));
+    assert.equal(text('overfitting'), undefined);
+  });
+
+  test('a file that fails after you left, or after another tab took over, is still reported', async t => {
+    const { github, device } = await start(t);
+    const page = await device();
+    const asked = [], answers = ['dismiss', 'accept', 'accept']; page.on('dialog', d => { asked.push(`${d.type()} ${d.message()}`); d[answers.shift()](); });
+    const told = async () => { for (let i = 0; i < 100 && !asked.length; i++) await page.waitForTimeout(50); return asked.shift() ?? 'nothing'; };
+    const files = ['a.csv', 'b.csv'].map(name => ({ name, mimeType: 'text/csv', buffer: Buffer.from(name) }));
+    const hold = async () => { let go; const held = new Promise(done => { go = done; }); await page.route('**/contents/files/**', async route => { await held; await route.abort(); }, { times: 1 }); return go; };
+    await signIn(page, github.url); await open(page, 'Overfitting'); await page.click('main a.button'); await page.waitForSelector('#editor');
+    let fail = await hold(); await addFiles(page, files[0]); await says(page, 'Adding a.csv');
+    await page.reload({ timeout: 1000 }).catch(() => {}); // asks first, and "no" stays
+    assert.match(await told(), /^beforeunload/); await says(page, 'Adding a.csv');
+    await page.evaluate(() => { location.hash = '#note/recall'; }); await page.locator('main h1', { hasText: 'Recall' }).waitFor();
+    fail(); assert.match(await told(), /^alert Overfitting: a\.csv was not added: Can't reach GitHub/);
+    await open(page, 'Overfitting'); await page.click('main a.button'); await page.waitForSelector('#editor');
+    const confirm = await holdSaves(page); await addFiles(page, ...files); await says(page, 'Adding a.csv');
+    const other = await page.device.newPage(); await other.goto(page.url()); await other.click('text=Edit here instead'); await other.waitForSelector('#edit-body');
+    confirm(); assert.match(await told(), /a\.csv was not added: another tab took over this note\.\nb\.csv was not added: another tab/);
+    await says(page, 'now being edited in another tab');
+    assert.equal(await page.evaluate(() => localStorage.getItem('draft:me/notes:overfitting')), null);
+  });
+
+  test('pictures that are links stay pictures, and odd paths ask GitHub for nothing', async t => {
+    const { github, device } = await start(t);
+    github.libraries['me/notes'].files['notes/links.md'] = note('Links', 'Basics', '[![dot](../files/dot.gif)](../files/dot.gif)\n\n![a](../files/..%2f..%2fuser.png) [b](../files/%2e%2e%2f..%2fuser)');
+    const page = await device(), paths = []; page.on('request', r => paths.push(new URL(r.url()).pathname));
+    await signIn(page, github.url); await open(page, 'Links');
+    await page.waitForFunction(() => document.querySelector('article img')?.naturalWidth === 1);
+    assert.equal(await page.innerText('article button.file'), 'dot.gif'); assert.equal(await page.locator('article button.file').count(), 1);
+    await page.locator('article .warn', { hasText: 'not shown' }).waitFor();
+    assert.deepEqual(paths.filter(path => path.startsWith('/repos/') && !path.includes('/contents/files/dot.gif')), []);
   });
 
   test('a script hidden in a note does not run, and nothing can be sent elsewhere', async t => {

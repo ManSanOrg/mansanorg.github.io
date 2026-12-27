@@ -49,7 +49,7 @@ function keepDraft(key, draft) {
   const text = JSON.stringify(draft);
   try { localStorage.setItem(key, text); unkept.delete(key); return true; } catch { unkept.set(key, text); return false; }
 }
-window.addEventListener('beforeunload', event => { if (unkept.size) event.preventDefault(); });
+window.addEventListener('beforeunload', event => { if (unkept.size || saving.size) event.preventDefault(); });
 
 // ---- Signing in ----
 
@@ -213,7 +213,7 @@ function render(body) {
   }
   for (const link of page.querySelectorAll('a[href]:not(svg a)')) {
     const path = pathInLibrary(link.getAttribute('href'));
-    if (path.startsWith('files/')) link.replaceWith(...fileButton(path, link.textContent));
+    if (path.startsWith('files/')) link.replaceWith(...link.querySelectorAll('img'), ...fileButton(path, link.textContent.trim()));
   }
   for (const link of page.querySelectorAll('a, area')) { // attributes, because links inside drawings have no such properties
     link.setAttribute('target', '_blank'); link.setAttribute('rel', 'noopener noreferrer');
@@ -228,10 +228,10 @@ function render(body) {
 }
 
 const kind = path => path.split('.').pop().toLowerCase();
-const pathInLibrary = link => { // '' when it leads somewhere else
+const pathInLibrary = link => { // '' when it leads somewhere else, also by way of an encoded "../"
   try {
-    const url = new URL(link, 'https://library/notes/');
-    return url.host === 'library' ? decodeURIComponent(url.pathname.slice(1)) : '';
+    const url = new URL(link, 'https://library/notes/'), path = decodeURIComponent(url.pathname.slice(1));
+    return url.host === 'library' && !path.split('/').includes('..') ? path : '';
   } catch { return ''; }
 };
 
@@ -255,11 +255,11 @@ async function loadPicture(src) {
 
 // Attached files are only ever downloaded. A web page or drawing opened inside the app could read the key.
 function fileButton(path, name) {
-  const status = el('small', { role: 'status' });
-  const button = el('button', { type: 'button', className: 'file', textContent: name || path, onclick: async () => {
+  const status = el('small', { role: 'status' }), file = path.split('/').pop();
+  const button = el('button', { type: 'button', className: 'file', textContent: name || file, onclick: async () => {
     button.disabled = true; status.className = 'quiet'; status.textContent = ' Getting it…';
     try {
-      el('a', { href: await fetchFile(path), download: path.split('/').pop() }).click();
+      el('a', { href: await fetchFile(path), download: file }).click();
       status.textContent = '';
     } catch (e) { status.className = 'warn'; status.textContent = ` Not downloaded: ${e.message}`; }
     button.disabled = false;
@@ -370,10 +370,10 @@ function showEditor(slug, note, key, left, release) {
   const clash = el('section', { className: 'clash', hidden: true });
   const fields = el('fieldset');
   const say = (text, bad) => { status.textContent = text; status.className = bad ? 'warn' : 'quiet'; };
-  const KEPT = 'Not saved yet. Your edit is kept on this device.';
+  const kept = () => (unkept.has(key) ? 'This device has no room to keep drafts. Save before you close this page.' : stored(key) ? 'Not saved yet. Your edit is kept on this device.' : '');
 
   const changed = () => {
-    if (keepDraft(key, draft)) say(KEPT); else say('This device has no room to keep drafts. Save before you close this page.', true);
+    keepDraft(key, draft); say(kept(), unkept.has(key));
     if (home === library) drawList();
   };
   const field = (name, label, props = {}) => {
@@ -415,7 +415,7 @@ function showEditor(slug, note, key, left, release) {
       fields.disabled = false;
       if (e.clash) showClash(e.theirs);
       else {
-        say(`${e.message} ${stored(key) ? KEPT : ''}`, true);
+        say(`${e.message} ${kept()}`, true);
         if (e.status === 401) status.append(' ', el('button', { type: 'button', className: 'plain', textContent: 'Sign in again', onclick: () => signOut() }));
         if (e.changed && home === library) refresh();
       }
@@ -440,29 +440,30 @@ function showEditor(slug, note, key, left, release) {
   }
 
   function remove() {
-    if (!confirm(`Delete "${note.title}" on all your devices? GitHub keeps the old version, so it can be brought back.`)) return;
+    const sent = stored(key);
+    if (!confirm(`Delete "${note.title}" on all your devices? GitHub keeps the last saved version, so that can be brought back.${sent ? ' Your unsaved edit can not.' : ''}`)) return;
     busy('Deleting…', async () => {
-      const sent = stored(key);
-      await home.remove(slug, note.sha);
+      await home.remove(slug, draft.sha); // the version this editor started from: a newer one was never on the screen
       finish(slug, null, sent);
     });
   }
 
   const addFiles = files => busy('', async () => {
     const problems = [];
+    let status;
     for (const file of files) {
-      say(`Adding ${file.name}…`);
       try {
-        const line = await attach(home, file, original.checked);
-        if (!taken) insert(line);
+        const line = !taken && (say(`Adding ${file.name}…`), await attach(home, file, original.checked));
+        if (taken) throw new Error('another tab took over this note.');
+        insert(line);
       } catch (e) {
-        if (e.status === 401) throw e;
         problems.push(`${file.name} was not added: ${e.message}`);
+        if (e.status === 401) status = 401;
       }
-      if (taken) return takenOver();
     }
-    if (problems.length) throw new Error(problems.join(' '));
-    fields.disabled = false; changed();
+    if (!problems.length) { fields.disabled = false; return changed(); }
+    if (left.aborted || taken) alert(`${note.title || 'New note'}: ${problems.join('\n')}`); // this editor can no longer show it
+    throw Object.assign(new Error(problems.join(' ')), { status });
   });
 
   function insert(line) { // as its own paragraph, below the line with the cursor
@@ -477,7 +478,7 @@ function showEditor(slug, note, key, left, release) {
     if (file.size > 5e5 || /[\0\uFFFD]/.test(text)) throw new Error(`${file.name} is ${file.size > 5e5 ? 'too long' : 'not plain text (UTF-8)'}, so it cannot become a note. You can add it to a note as a file.`);
     if (taken) return takenOver();
     fields.disabled = false;
-    if (stored(key) && !confirm('Replace what is in the editor now with this file?')) return say(KEPT);
+    if (stored(key) && !confirm('Replace what is in the editor now with this file?')) return say(kept());
     const name = file.name.replace(/\.\w+$/, ''), { title, subject, topic, head, body } = parse({ slug: name, text });
     const heading = title === name && /^# +(.+)\n*/.exec(body);
     Object.assign(draft, { title: heading ? heading[1].replace(/[*_`]/g, '').trim() : title, subject, topic, head, body: heading ? body.slice(heading[0].length) : body });
@@ -491,7 +492,7 @@ function showEditor(slug, note, key, left, release) {
   }
 
   function showClash(theirs) {
-    say(KEPT, true);
+    say(kept(), true);
     clash.replaceChildren(
       el('h2', { textContent: theirs ? 'This note also changed on another device' : 'This note was deleted on another device' }),
       el('p', { textContent: theirs ? 'Here is the other version. Yours is still in the editor below. Copy over anything you want to keep, then choose one.' : 'Your version is still in the editor below.' }),
@@ -522,7 +523,7 @@ function showEditor(slug, note, key, left, release) {
       } }),
       ...(slug && note ? [el('button', { type: 'button', className: 'plain delete', textContent: 'Delete note', onclick: remove })] : [])));
   const form = el('form', { id: 'editor', onsubmit: event => { event.preventDefault(); save(); } }, status, clash, fields);
-  if (readDraft(slug)) say(KEPT);
+  say(kept(), unkept.has(key));
   $('main').replaceChildren(backLink(), el('h1', { textContent: slug ? 'Edit note' : 'New note' }), form);
   return { takenOver };
 }
