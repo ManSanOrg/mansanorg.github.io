@@ -1,4 +1,4 @@
-import * as store from './store.js';
+import { openLibrary } from './store.js';
 const { marked, DOMPurify, katex } = globalThis;
 
 const $ = id => document.getElementById(id);
@@ -10,14 +10,15 @@ const el = (tag, props = {}, ...kids) => {
 const PICTURES = { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp', avif: 'image/avif' };
 const TEMPLATE = '\n\n## When to use it\n\n\n\n## What goes wrong\n\n\n\n## Example\n\n```python\n\n```\n\n## Recall questions\n\n1. \n2. \n';
 
-let repo = '', notes = new Map(), pictures = new Map(), loadError = '', isPublic = false, saves = 0;
+let library = null, repo = '', notes = new Map(), pictures = new Map(), loadError = '', isPublic = false, saves = 0;
 
 // ---- Note files: a few "name: value" lines between --- marks, then the text ----
 
 const FIELDS = ['title', 'subject', 'topic'];
 
 function parse({ slug, text, sha, cut }) {
-  const found = /^---\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/.exec(text);
+  text = text.replace(/^\uFEFF/, ''); // Windows programs may add this invisible mark
+  const found = /^---\r?\n(?=[\w-]+:)([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/.exec(text);
   const head = found ? found[1].split(/\r?\n/) : [];
   const get = name => {
     const value = head.find(line => line.startsWith(name + ':'))?.slice(name.length + 1).trim() ?? '';
@@ -38,18 +39,23 @@ function build(note) {
 // ---- Drafts: kept on this device until GitHub confirms the save ----
 
 const draftKey = slug => `draft:${repo}:${slug}`;
-const draftSlugs = () => Object.keys(localStorage).filter(k => k.startsWith(draftKey(''))).map(k => k.slice(draftKey('').length));
-const readDraft = slug => JSON.parse(localStorage.getItem(draftKey(slug)));
-const dropDraft = slug => localStorage.removeItem(draftKey(slug));
-function keepDraft(slug, draft) {
-  try { localStorage.setItem(draftKey(slug), JSON.stringify(draft)); return true; } catch { return false; }
+const unkept = new Map(); // drafts the device had no room for: they last until this page closes
+const stored = key => unkept.get(key) ?? localStorage.getItem(key);
+const draftSlugs = () => [...new Set([...Object.keys(localStorage), ...unkept.keys()])]
+  .filter(k => k.startsWith(draftKey(''))).map(k => k.slice(draftKey('').length));
+const readDraft = slug => JSON.parse(stored(draftKey(slug)));
+function dropDraft(key) { unkept.delete(key); localStorage.removeItem(key); }
+function keepDraft(key, draft) {
+  const text = JSON.stringify(draft);
+  try { localStorage.setItem(key, text); unkept.delete(key); return true; } catch { unkept.set(key, text); return false; }
 }
+window.addEventListener('beforeunload', event => { if (unkept.size) event.preventDefault(); });
 
 // ---- Signing in ----
 
 function showSignIn(message = '') {
   leaveEditor();
-  store.connect('', '');
+  library = null;
   notes.clear(); pictures.clear();
   $('main').replaceChildren(); $('list').replaceChildren(); $('search').value = '';
   $('app').hidden = true; $('signin').hidden = false;
@@ -77,9 +83,12 @@ $('signin').addEventListener('submit', async event => {
   if (!name) return say('Write the repository as owner/repository.');
   if (!/^\w+$/.test(key)) return say('This does not look like a GitHub key. Copy it again without spaces.');
   say('Opening…');
-  store.connect(name, key);
-  try { take(await store.load()); } catch (e) { return say(e.message); }
+  const opening = library = openLibrary(name, key);
+  let loaded;
+  try { loaded = await opening.load(); } catch (e) { if (library === opening) say(e.message); return; }
+  if (library !== opening) return;
   repo = name;
+  take(loaded);
   try { localStorage.setItem('library', JSON.stringify({ repo, key })); } catch { /* works until the page closes */ }
   navigator.storage?.persist?.(); // ask the browser not to clear the key and drafts
   showApp();
@@ -89,19 +98,20 @@ $('signout').addEventListener('click', () => signOut());
 
 // ---- Loading ----
 
-function take(library) {
-  notes = new Map(library.notes.map(n => [n.slug, parse(n)]));
-  isPublic = !library.isPrivate;
+function take(loaded) {
+  notes = new Map(loaded.notes.map(n => [n.slug, parse(n)]));
+  isPublic = !loaded.isPrivate;
   loadError = '';
 }
 
 async function refresh() {
-  const before = saves;
+  const before = saves, from = library;
   try {
-    const library = await store.load();
-    if (before !== saves) return; // a save finished meanwhile, so this answer is already old
-    take(library);
+    const loaded = await from.load();
+    if (from !== library || before !== saves) return; // signed out, or a save finished meanwhile: this answer is old
+    take(loaded);
   } catch (e) {
+    if (from !== library) return;
     if (e.status === 401 && !$('editor')) return signOut(e.message);
     loadError = e.message;
   }
@@ -175,15 +185,15 @@ const backLink = () => el('a', { className: 'back', href: '#', textContent: '‹
 // ---- Reading a note ----
 
 const escape = text => text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-const formula = (name, level, sign, rule) => ({
+const formula = (name, level, sign, rule) => ({ // `sign` finds where one may start
   name, level,
-  start: src => { const at = src.indexOf(sign); return at < 0 ? undefined : at; },
-  tokenizer: src => { const found = rule.exec(src); return found ? { type: name, raw: found[0], tex: found[1] } : undefined; },
+  start: src => { const at = src.search(sign); return at < 0 ? undefined : at; },
+  tokenizer: src => { const found = rule.exec(src); return found ? { type: name, raw: found[0], tex: found[1] ?? found[2] } : undefined; },
   renderer: token => `<span data-formula="${level}">${escape(token.tex)}</span>`,
 });
 marked.use({ extensions: [
-  formula('formulaBlock', 'block', '$$', /^\$\$([\s\S]+?)\$\$[ \t]*(?:\n|$)/),
-  formula('formulaInline', 'inline', '$', /^\$(?!\s)([^$\n]*[^$\s])\$(?!\d)/), // "$5 and $10" stays text
+  formula('formulaBlock', 'block', /^\$\$/m, /^\$\$([\s\S]+?)\$\$[ \t]*(?:\n|$)/),
+  formula('formulaInline', 'inline', /\$/, /^(?:\$\$([^$\n]+)\$\$|\$(?!\s)([^$\n]*[^$\s])\$(?!\d))/), // "$5 and $10" stays text
 ] });
 
 function render(body) {
@@ -212,7 +222,7 @@ async function loadPicture(src) {
   const type = PICTURES[path.split('.').pop().toLowerCase()];
   if (!type) throw new Error('this kind of picture is not supported.');
   if (!pictures.has(path)) {
-    const loading = store.file(path).then(data => URL.createObjectURL(new Blob([data], { type })));
+    const loading = library.file(path).then(data => URL.createObjectURL(new Blob([data], { type })));
     loading.catch(() => pictures.delete(path));
     pictures.set(path, loading);
   }
@@ -250,7 +260,7 @@ async function openEditor(slug) {
       return await navigator.locks.request(key, options, async lock => {
         if (!lock) return 'busy';
         if (waited && before === saves) { // another tab had it and may have saved a newer version
-          try { const library = await store.load(); if (!left.signal.aborted) take(library); } catch { /* a clash would show it later */ }
+          try { const loaded = await library.load(); if (!left.signal.aborted) take(loaded); } catch { /* a clash would show it later */ }
         }
         if (left.signal.aborted) return;
         const note = slug ? notes.get(slug) : BLANK;
@@ -274,6 +284,7 @@ async function openEditor(slug) {
 
 function showEditor(slug, note, key, left, release) {
   let taken = false;
+  const home = library;
   left.addEventListener('abort', () => { if (!saving.has(key)) release(); });
   const draft = readDraft(slug) ?? { ...note };
   const status = el('p', { role: 'status' });
@@ -286,7 +297,7 @@ function showEditor(slug, note, key, left, release) {
     const input = el(name === 'body' ? 'textarea' : 'input', { id: `edit-${name}`, value: draft[name], ...props });
     input.addEventListener('input', () => {
       draft[name] = input.value;
-      if (keepDraft(slug, draft)) say(KEPT); else say('This device cannot keep drafts. Save before you leave this page.', true);
+      if (keepDraft(key, draft)) say(KEPT); else say('This device has no room to keep drafts. Save before you close this page.', true);
       drawList();
     });
     return el('div', { className: name }, el('label', { htmlFor: input.id, textContent: label }), input);
@@ -304,9 +315,13 @@ function showEditor(slug, note, key, left, release) {
 
   // `sent` is the draft as it was when the save began. Anything newer in its place stays.
   const finish = (name, saved, sent) => {
+    if (stored(key) === sent) dropDraft(key);
+    if (home !== library) { // signed out meanwhile, and maybe back in
+      if (library && !$('app').hidden) refresh();
+      return;
+    }
     saves++;
     notes.set(name, parse({ slug: name, ...saved }));
-    if (localStorage.getItem(key) === sent) localStorage.removeItem(key);
     if (form.isConnected) return location.replace(`#note/${encodeURIComponent(name)}`);
     drawList(); // the reader went elsewhere meanwhile, so leave them there
     if (route()[0] === 'note') show();
@@ -314,11 +329,11 @@ function showEditor(slug, note, key, left, release) {
 
   async function save() {
     if (!draft.title.trim()) { say('Give the note a title first.', true); $('edit-title').focus(); return; }
-    const text = build(draft), sent = localStorage.getItem(key);
+    const text = build(draft), sent = stored(key);
     fields.disabled = true; clash.hidden = true; say('Saving…');
     saving.add(key);
     try {
-      const [name, sha] = slug ? [slug, await store.save(slug, text, draft.sha)] : await saveNew(draft.title, text);
+      const [name, sha] = slug ? [slug, await home.save(slug, text, draft.sha)] : await saveNew(home, draft.title, text);
       finish(name, { text, sha }, sent);
     } catch (e) {
       if (taken) return takenOver();
@@ -346,9 +361,9 @@ function showEditor(slug, note, key, left, release) {
       el('p', { textContent: theirs ? 'Here is the other version. Yours is still in the editor below. Copy over anything you want to keep, then choose one.' : 'Your version is still in the editor below.' }),
       ...(theirs ? [el('pre', { tabIndex: 0, textContent: theirs.text })] : []),
       el('div', { className: 'bar' },
-        el('button', { type: 'button', textContent: 'Save mine', onclick: () => { draft.sha = theirs?.sha; keepDraft(slug, draft); save(); } }),
+        el('button', { type: 'button', textContent: 'Save mine', onclick: () => { draft.sha = theirs?.sha; keepDraft(key, draft); save(); } }),
         ...(theirs ? [el('button', { type: 'button', className: 'plain', textContent: 'Keep the other version', onclick: () => {
-          if (confirm('Throw away your unsaved edit and keep the other version?')) finish(slug, theirs, localStorage.getItem(key));
+          if (confirm('Throw away your unsaved edit and keep the other version?')) finish(slug, theirs, stored(key));
         } })] : [])));
     clash.hidden = false;
     clash.scrollIntoView({ block: 'start' });
@@ -361,8 +376,8 @@ function showEditor(slug, note, key, left, release) {
     el('div', { className: 'bar' },
       el('button', { textContent: 'Save' }),
       el('button', { type: 'button', className: 'plain', textContent: 'Cancel', onclick: () => {
-        if (localStorage.getItem(draftKey(slug)) && !confirm('Throw away this unsaved edit?')) return;
-        dropDraft(slug);
+        if (stored(key) && !confirm('Throw away this unsaved edit?')) return;
+        dropDraft(key);
         location.hash = notes.has(slug) ? `note/${encodeURIComponent(slug)}` : '';
       } })));
   const form = el('form', { id: 'editor', onsubmit: event => { event.preventDefault(); save(); } }, status, clash, fields);
@@ -371,21 +386,26 @@ function showEditor(slug, note, key, left, release) {
   return { takenOver };
 }
 
-async function saveNew(title, text) {
-  const base = title.toLowerCase().replace(/[^\p{L}\p{M}\p{N}]+/gu, '-').replace(/^-+|-+$/g, '').slice(0, 80) || 'note';
+async function saveNew(library, title, text) {
+  let base = title.normalize().toLowerCase().replace(/[^\p{L}\p{M}\p{N}]+/gu, '-').replace(/^-+|-+$/g, '');
+  base = [...base].slice(0, 60).join('') || 'note';
+  if (/^(con|prn|aux|nul|(com|lpt)[\d¹²³])$/.test(base)) base += '-note'; // Windows cannot store files with these names
   for (let n = 1; ; n++) {
     const slug = n > 1 ? `${base}-${n}` : base;
-    if (notes.has(slug)) continue;
-    try { return [slug, await store.save(slug, text)]; } catch (e) { if (!e.clash) throw e; } // name taken on another device
+    try { return [slug, await library.save(slug, text)]; } catch (e) { if (!e.clash) throw e; } // name taken by another note
   }
 }
 
 // ---- Start ----
 
-const saved = JSON.parse(localStorage.getItem('library'));
+let saved;
+try { saved = JSON.parse(localStorage.getItem('library')); } catch (e) {
+  document.body.textContent = 'This browser blocks storage for this site, so the app cannot keep your key or your unsaved edits. Allow site data for this address, then reload.';
+  throw e;
+}
 if (saved) {
   repo = saved.repo;
-  store.connect(repo, saved.key);
+  library = openLibrary(repo, saved.key);
   $('list-message').textContent = 'Opening your notes…';
   $('app').hidden = false;
   $('library').textContent = repo;

@@ -3,7 +3,6 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "vendor": "node test/vendor.mjs",
     "pretend": "node test/pretend-github.mjs",
     "test": "node --test test/"
   },

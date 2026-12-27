@@ -198,6 +198,148 @@ describe('app', { concurrency: 8 }, () => {
     assert.equal(await page.inputValue('#edit-body'), 'Typing here');
   });
 
+  test('a slow save shows on the page once it is done', async t => {
+    const { github, device } = await start(t);
+    const page = await device();
+    await signIn(page, github.url);
+    const confirm = await holdSaves(page);
+    await edit(page, 'Overfitting', 'New text'); await save(page); await page.goBack();
+    await page.locator('main .warn', { hasText: 'unsaved edit' }).waitFor();
+    confirm();
+    await page.locator('article', { hasText: 'New text' }).waitFor();
+    assert.equal(await page.locator('main .warn').count(), 0);
+  });
+
+  test('switching library while notes are loading does not mix them', async t => {
+    const { github, device } = await start(t);
+    const page = await device();
+    await signIn(page, github.url); await page.locator('#list a').first().waitFor();
+    let answer; const held = new Promise(done => { answer = done; });
+    await page.route('**/graphql', async route => { await held; await route.continue(); }, { times: 1 });
+    await comeBack(page);
+    await page.click('#signout');
+    await signIn(page, '', 'friend/library'); await page.locator('#list a', { hasText: 'Their note' }).waitFor();
+    const late = page.waitForResponse('**/graphql'); answer(); await late;
+    await page.waitForTimeout(200);
+    assert.deepEqual(await page.locator('#list a span').allTextContents(), ['Their note']);
+  });
+
+  test('a save that is still busy never lands in the library opened after it', async t => {
+    const { github, device, text } = await start(t);
+    const page = await device();
+    await signIn(page, github.url);
+    github.libraries['me/notes'].files['notes/secret.md'] = note('Secret', 'Basics', 'Made on the phone');
+    const confirm = await holdSaves(page);
+    await page.click('text=New note'); await page.fill('#edit-title', 'Secret'); await page.fill('#edit-body', 'Private text'); await save(page);
+    await page.click('#signout');
+    await signIn(page, '', 'friend/library'); await page.locator('#list a', { hasText: 'Their note' }).waitFor();
+    confirm();
+    for (let i = 0; i < 40 && !text('secret-2') && !text('secret', 'friend/library'); i++) await page.waitForTimeout(50);
+    assert.deepEqual(Object.keys(github.libraries['friend/library'].files), ['notes/theirs.md']);
+    assert.match(text('secret-2'), /Private text/);
+    assert.equal(await page.locator('#list a').count(), 1);
+  });
+
+  test('with full storage the edit stays while the page is open, and the app asks before it goes', async t => {
+    const { github, device } = await start(t);
+    const page = await device();
+    const asked = []; page.on('dialog', d => { asked.push(d.type()); return d.dismiss(); });
+    await signIn(page, github.url); await open(page, 'Overfitting');
+    await page.evaluate(() => { for (let s = 'x'.repeat(1 << 20); s.length;) try { localStorage.setItem('fill' + Math.random(), s); } catch { s = s.slice(0, s.length >> 1); } });
+    await page.click('main a.button'); await page.fill('#edit-body', 'No room for this');
+    await page.locator('#editor .warn').waitFor();
+    await page.click('#editor button:text-is("Cancel")');
+    assert.deepEqual(asked, ['confirm']);
+    await open(page, 'Recall'); await open(page, 'Overfitting'); await page.click('text=Continue editing');
+    assert.equal(await page.inputValue('#edit-body'), 'No room for this');
+    await page.close({ runBeforeUnload: true });
+    for (let i = 0; i < 40 && asked.length < 2; i++) await new Promise(done => setTimeout(done, 50));
+    assert.deepEqual(asked, ['confirm', 'beforeunload']);
+    await save(page); await page.locator('article', { hasText: 'No room for this' }).waitFor();
+  });
+
+  test('blocked storage gives an explanation, not an empty page', async t => {
+    const { github, device } = await start(t);
+    const page = await device();
+    await page.addInitScript(() => Object.defineProperty(window, 'localStorage', { get() { throw new DOMException('denied', 'SecurityError'); } }));
+    await page.goto(github.url);
+    await page.locator('body', { hasText: 'This browser blocks storage' }).waitFor();
+  });
+
+  test('files made outside the app are read correctly', async t => {
+    const { github, device, text } = await start(t);
+    const { files } = github.libraries['me/notes'];
+    files['notes/bom.md'] = Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), note('Saved by Windows', 'Basics', 'Text', 'mark: rusty\n')]);
+    files['notes/rule.md'] = Buffer.from('---\nBetween two lines\n---\nAfter\n');
+    files['notes/huge.md'] = note('Huge', 'Basics', 'x '.repeat(300 * 1024));
+    files['notes/folder/inside.md'] = note('Inside', 'Basics', 'x');
+    files['notes/broken.md'] = Buffer.from([0, 1, 2]);
+    const page = await device();
+    await signIn(page, github.url);
+    await edit(page, 'Saved by Windows', 'Changed'); await save(page);
+    await page.locator('article', { hasText: 'Changed' }).waitFor();
+    assert.match(text('bom'), /^---\ntitle: Saved by Windows\n[\s\S]*mark: rusty\n---\n\nChanged\n$/);
+    await open(page, 'rule');
+    assert.match(await page.locator('article').innerText(), /Between two lines[\s\S]*After/);
+    await open(page, 'Huge');
+    assert.ok(await page.isVisible('text=Too long to edit here'));
+    await page.goto(github.url + '#edit/huge'); await page.locator('main', { hasText: 'Too long to edit here' }).waitFor();
+    assert.equal(await page.locator('#editor').count(), 0);
+  });
+
+  test('a clash with a version too long to show keeps the edit', async t => {
+    const { github, device, text } = await start(t);
+    const page = await device();
+    await signIn(page, github.url);
+    await edit(page, 'Overfitting', 'Mine');
+    github.libraries['me/notes'].files['notes/overfitting.md'] = note('Overfitting', 'Basics', 'x '.repeat(600 * 1024));
+    await save(page);
+    await says(page, 'too long to show here');
+    assert.equal(await page.inputValue('#edit-body'), 'Mine');
+    assert.ok(text('overfitting').length > 1e6);
+  });
+
+  test('titles that make difficult file names still save', async t => {
+    const { github, device, text } = await start(t);
+    const page = await device();
+    await signIn(page, github.url);
+    for (const title of ['Con', 'a'.repeat(59) + '𠮷 and more', '???']) {
+      await page.click('text=New note'); await page.fill('#edit-title', title); await save(page);
+      await page.locator('main h1', { hasText: title }).waitFor();
+    }
+    assert.ok(text('con-note') && text('a'.repeat(59) + '𠮷') && text('note'));
+    assert.equal(text('con'), undefined);
+  });
+
+  test('a slow picture still shows', async t => {
+    const { github, device } = await start(t);
+    const page = await device();
+    await signIn(page, github.url); await page.locator('#list a').first().waitFor();
+    await page.evaluate(() => { const real = AbortSignal.timeout; AbortSignal.timeout = ms => real.call(AbortSignal, ms / 100); }); // 30 s becomes 0.3 s
+    await page.route('**/files/**', async route => { await new Promise(done => setTimeout(done, 800)); await route.continue(); });
+    await open(page, 'Overfitting');
+    await page.waitForFunction(() => document.querySelector('article img')?.naturalWidth === 1);
+  });
+
+  test('nothing sticks out on a narrow phone', async t => {
+    const { github, device } = await start(t);
+    const { files } = github.libraries['me/notes'];
+    files['notes/long.md'] = note('A long title that needs more than one line in the list', 'Basics', 'Text $\\text{precision} = \\frac{TP}{TP+FP} + \\text{something long here} + \\text{and more}$ end.\n\nMid $$F_1$$ sentence.\n\n`' + 'code'.repeat(40) + '`', 'mark: forgot\n');
+    files['notes/word.md'] = note('W'.repeat(60), 'Basics', 'x', 'mark: rusty\n');
+    const page = await device({ ...PHONE, viewport: { width: 320, height: 640 } });
+    await signIn(page, github.url); await page.locator('#list a').first().waitFor();
+    const outside = await page.evaluate(() => [...document.querySelectorAll('#list a')].filter(row => {
+      const edges = node => { const range = document.createRange(); range.selectNodeContents(node); return range.getBoundingClientRect(); }; // the text itself, not its box
+      const [name, mark] = [...row.children].map(edges);
+      return mark.width && (mark.right > row.getBoundingClientRect().right - 9 || name.right > mark.left);
+    }).map(row => row.textContent));
+    assert.deepEqual(outside, []);
+    await open(page, 'A long title');
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth) <= 320);
+    assert.equal(await page.locator('article math').count(), 2);
+    assert.ok(!(await page.locator('article').innerText()).includes('$$'));
+  });
+
   test('two tabs cannot replace or delete each other\'s text', async t => {
     const { github, device, text } = await start(t);
     const one = await device();
@@ -258,6 +400,7 @@ describe('app', { concurrency: 8 }, () => {
     await save(page);
     await says(page, "Can't reach GitHub");
     assert.match(text('cross-validation-k-folds'), /Split k times/);
+    await comeBack(page); await page.locator('#list a', { hasText: 'Cross-validation' }).nth(1).waitFor(); // the draft and the note that did arrive
     await save(page);
     await page.locator('main h1', { hasText: 'Cross-validation: k folds' }).waitFor();
     assert.match(text('cross-validation-k-folds'), /title: "Cross-validation: k folds"/);

@@ -24,7 +24,7 @@ input, textarea {
   width: 100%; min-height: 44px; padding: 10px 12px; border: 1px solid var(--line); border-radius: var(--round);
   background: var(--field); color: var(--ink); font: inherit;
 }
-textarea { font: 15px/1.55 Consolas, ui-monospace, monospace; resize: vertical; }
+textarea { font: 16px/1.5 Consolas, ui-monospace, monospace; resize: vertical; }
 label { display: block; margin: 14px 0 4px; font-weight: 600; font-size: 14px; }
 fieldset { border: 0; margin: 0; padding: 0; }
 .pair { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
@@ -44,7 +44,8 @@ nav h3 { font-size: 14px; margin: 12px 8px 2px; }
 nav #list a { display: flex; justify-content: space-between; align-items: center; gap: 8px; min-height: 44px; padding: 8px 10px; border-radius: var(--round); color: inherit; text-decoration: none; }
 nav #list a:hover { background: var(--field); }
 nav #list a[aria-current] { background: var(--on); color: var(--mint); }
-nav small { font-size: 13px; white-space: nowrap; }
+nav #list span { overflow-wrap: anywhere; }
+nav small { flex: none; font-size: 13px; white-space: nowrap; }
 nav small::first-letter { text-transform: uppercase; }
 nav > .quiet { margin: 22px 8px 0; overflow-wrap: anywhere; }
 #list-message:empty { display: none; }
@@ -65,6 +66,7 @@ code { font-family: Consolas, ui-monospace, monospace; }
 :not(pre) > code { background: var(--field); border-radius: 4px; padding: 1px 5px; }
 math { font-size: 1.12em; }
 [data-formula=block] { display: block; overflow-x: auto; overflow-y: hidden; padding: 10px 0; }
+article :is(p, ul, ol, blockquote):has([data-formula=inline]) { overflow-x: auto; overflow-y: hidden; } /* scroll a long formula, not the page */
 
 .clash { border: 1px solid var(--coral); border-radius: var(--round); padding: 4px 18px 14px; margin-bottom: 18px; }
 .clash h2 { font-size: 20px; margin: 14px 0 0; }
