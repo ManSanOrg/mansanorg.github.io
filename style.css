@@ -8,6 +8,7 @@
 [hidden] { display: none !important; }
 body { margin: 0; background: var(--bg); color: var(--ink); font: 16px/1.6 "Segoe UI", system-ui, sans-serif; }
 a { color: var(--mint); }
+a.missing { color: var(--quiet); text-decoration-style: dashed; }
 :focus-visible { outline: 2px solid var(--mint); outline-offset: 2px; }
 main:focus { outline: none; }
 .quiet { color: var(--quiet); font-size: 14px; }

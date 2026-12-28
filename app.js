@@ -24,16 +24,50 @@ function parse({ slug, text, sha, cut }) {
     const value = head.find(line => line.startsWith(name + ':'))?.slice(name.length + 1).trim() ?? '';
     try { return value.startsWith('"') ? String(JSON.parse(value)) : value; } catch { return value; }
   };
+  const old = get('old-names');
+  let names;
+  try { names = JSON.parse(old).map(String); } catch { names = old.split(','); } // typed by hand
   return {
-    slug, sha, cut, head, body: text.slice(found?.[0].length ?? 0).replace(/^(?:[ \t]*\r?\n)+|\s+$/g, ''),
+    slug, sha, cut, head, old: names.map(n => n.trim()).filter(Boolean), body: text.slice(found?.[0].length ?? 0).replace(/^(?:[ \t]*\r?\n)+|\s+$/g, ''),
     title: get('title') || slug, subject: get('subject'), topic: get('topic'), mark: get('mark'),
   };
 }
 
 function build(note) {
   const quote = v => (/[:#"'[\]{}]|^[-?!&*|>%@`]/.test(v) ? JSON.stringify(v) : v);
-  const others = note.head.filter(line => !FIELDS.some(name => line.startsWith(name + ':')));
-  return ['---', ...FIELDS.map(name => `${name}: ${quote(note[name].trim())}`), ...others, '---', '', note.body.replace(/^(?:[ \t]*\n)+|\s+$/g, ''), ''].join('\n');
+  const others = note.head.filter(line => ![...FIELDS, 'old-names'].some(name => line.startsWith(name + ':')));
+  const known = new Set([sameName(note.title)]); // links to the names it had before must keep working
+  const old = [...note.old, note.was ?? ''].filter(n => n.trim() && !known.has(sameName(n)) && known.add(sameName(n)));
+  return ['---', ...FIELDS.map(name => `${name}: ${quote(note[name].trim())}`), ...others, ...(old.length ? [`old-names: ${JSON.stringify(old)}`] : []), '---', '', note.body.replace(/^(?:[ \t]*\n)+|\s+$/g, ''), ''].join('\n');
+}
+
+// ---- Links: [[Note name]] ----
+
+const sameName = name => name.normalize().toLowerCase().replace(/\s+/g, ' ').trim();
+
+// A note that has the name now goes before notes that had it earlier.
+function notesNamed(name) {
+  const all = [...notes.values()], wanted = sameName(name), now = all.filter(n => sameName(n.title) === wanted);
+  return now.length ? now : all.filter(n => n.old.some(old => sameName(old) === wanted));
+}
+
+const noteLink = note => `#note/${encodeURIComponent(note.slug)}`;
+
+function linkTo(name) {
+  const found = notesNamed(name);
+  if (found.length) return el('a', { textContent: name, href: found.length > 1 ? `#which/${encodeURIComponent(name)}` : noteLink(found[0]) });
+  return el('a', { textContent: name, className: 'missing', title: 'Not written yet. Press to start this note.', href: `#new/${encodeURIComponent(name)}`, onclick: async event => {
+    event.preventDefault();
+    const { href } = event.currentTarget, here = location.href;
+    await refresh(); // the other device may have made it meanwhile
+    if (location.href === here) location.href = notesNamed(name).length ? linkTo(name).href : href;
+  } });
+}
+
+function showWhich(name) {
+  $('main').replaceChildren(backLink(), el('h1', { textContent: name }),
+    el('p', { textContent: 'More than one note has this name. Which one do you mean?' }),
+    el('ul', {}, ...notesNamed(name).map(n => el('li', {}, el('a', { href: noteLink(n), textContent: n.title }), ` (${[n.subject, n.topic].filter(Boolean).join(', ') || 'no subject'})`))));
 }
 
 // ---- Drafts: kept on this device until GitHub confirms the save ----
@@ -142,10 +176,10 @@ function drawList() {
     if (n.topic !== topic) list.push(el('h3', { textContent: n.topic || 'No topic' }));
     ({ subject, topic } = n);
     const unsaved = drafts.has(n.slug);
-    const link = el('a', { href: n.unsaved ? editLink(n.slug) : `#note/${encodeURIComponent(n.slug)}` },
+    const link = el('a', { href: n.unsaved ? editLink(n.slug) : noteLink(n) },
       el('span', { textContent: n.title || 'New note' }),
       el('small', { textContent: unsaved ? 'Unsaved' : n.mark, className: unsaved ? 'warn' : '' }));
-    if (route()[1] === n.slug) link.setAttribute('aria-current', 'page');
+    if ([noteLink(n), editLink(n.slug)].includes(location.hash)) link.setAttribute('aria-current', 'page');
     list.push(link);
   }
   $('list').replaceChildren(...list);
@@ -158,7 +192,7 @@ function drawList() {
 
 $('search').addEventListener('input', drawList);
 
-// ---- Pages: #note/<slug>, #edit/<slug>, #new ----
+// ---- Pages: #note/<slug>, #edit/<slug>, #new, #new/<title>, #which/<name> ----
 
 const editLink = slug => (slug ? `#edit/${encodeURIComponent(slug)}` : '#new');
 
@@ -174,8 +208,9 @@ function show() {
   const [page, slug] = route();
   const note = notes.get(slug);
   $('app').dataset.page = page;
-  if (page === 'new') openEditor('');
+  if (page === 'new') openEditor('', slug);
   else if (page === 'edit' && canEdit(slug)) openEditor(slug);
+  else if (page === 'which' && notesNamed(slug).length) showWhich(slug);
   else if (note) showNote(note);
   else $('main').replaceChildren(backLink(), el('p', { className: 'quiet', textContent: page ? 'This note is not here.' : 'Choose a note from the list.' }));
 }
@@ -199,6 +234,10 @@ const formula = (name, level, sign, rule) => ({ // `sign` finds where one may st
 });
 marked.use({ extensions: [
   formula('formulaBlock', 'block', /^\$\$/m, /^\$\$([\s\S]+?)\$\$[ \t]*(?:\n|$)/),
+  { name: 'noteLink', level: 'inline',
+    start: src => { const at = src.indexOf('[['); return at < 0 ? undefined : at; },
+    tokenizer: src => { const found = /^\[\[([^[\]\n]+)\]\](?!\()/.exec(src); return found?.[1].trim() ? { type: 'noteLink', raw: found[0], to: found[1].trim() } : undefined; },
+    renderer: token => `<span data-note>${escape(token.to)}</span>` },
   formula('formulaInline', 'inline', /\$/, /^(?:\$\$([^$\n]+)\$\$|\$(?!\s)([^$\n]*[^$\s])\$(?!\d))/), // "$5 and $10" stays text
 ] });
 
@@ -218,6 +257,7 @@ function render(body) {
   for (const link of page.querySelectorAll('a, area')) { // attributes, because links inside drawings have no such properties
     link.setAttribute('target', '_blank'); link.setAttribute('rel', 'noopener noreferrer');
   }
+  for (const node of page.querySelectorAll('[data-note]')) node.replaceWith(linkTo(node.textContent));
   for (const pre of page.querySelectorAll('pre')) pre.tabIndex = 0; // so the keyboard can scroll long lines
   for (const img of page.querySelectorAll('img')) {
     const src = img.getAttribute('src') ?? '';
@@ -321,13 +361,13 @@ async function shrink(photo) {
 
 // ---- Editing a note ----
 
-const BLANK = { title: '', subject: '', topic: '', head: [], body: TEMPLATE };
+const BLANK = { title: '', subject: '', topic: '', head: [], old: [], body: TEMPLATE };
 const saving = new Set(); // drafts this tab is sending to GitHub right now
 let leaveEditor = () => {};
 
 // A draft has one place on this device, so only one editor in this browser may use it at a time. The browser's own
 // lock guards that: it is held until the editor is left and its save has finished, or until another tab takes over.
-async function openEditor(slug) {
+async function openEditor(slug, title = '') {
   const key = draftKey(slug), left = new AbortController(), before = saves;
   leaveEditor = () => left.abort();
 
@@ -340,7 +380,7 @@ async function openEditor(slug) {
           try { const loaded = await library.load(); if (!left.signal.aborted) take(loaded); } catch { /* a clash would show it later */ }
         }
         if (left.signal.aborted || lost) return;
-        const note = slug ? notes.get(slug) : BLANK;
+        const note = slug ? notes.get(slug) : { ...BLANK, title };
         if (slug && !canEdit(slug)) { setTimeout(show); return; } // deleted or too long by now
         drawList();
         await new Promise(release => { editor = showEditor(slug, note, key, left.signal, release); });
@@ -365,7 +405,8 @@ function showEditor(slug, note, key, left, release) {
   let taken = false;
   const home = library;
   left.addEventListener('abort', () => { if (!saving.has(key)) release(); });
-  const draft = readDraft(slug) ?? { ...note };
+  const unfinished = readDraft(slug);
+  const draft = { old: [], was: slug && note?.title, ...(unfinished ?? note) }; // `was`: the title in the version this edit replaces
   const status = el('p', { role: 'status' });
   const clash = el('section', { className: 'clash', hidden: true });
   const fields = el('fieldset');
@@ -427,6 +468,7 @@ function showEditor(slug, note, key, left, release) {
 
   function save() {
     if (!draft.title.trim()) { say('Give the note a title first.', true); $('edit-title').focus(); return; }
+    if (/[[\]]/.test(draft.title)) { say('A title cannot contain [ or ], because links to this note would not work.', true); $('edit-title').focus(); return; }
     const text = build(draft), tried = draft.tried ?? [];
     return busy('Saving…', async () => {
       const version = await versionOf(text);
@@ -479,9 +521,9 @@ function showEditor(slug, note, key, left, release) {
     if (taken) return takenOver();
     fields.disabled = false;
     if (stored(key) && !confirm('Replace what is in the editor now with this file?')) return say(kept());
-    const name = file.name.replace(/\.\w+$/, ''), { title, subject, topic, head, body } = parse({ slug: name, text });
+    const name = file.name.replace(/\.\w+$/, ''), { title, subject, topic, head, old, body } = parse({ slug: name, text });
     const heading = title === name && /^# +(.+)\n*/.exec(body);
-    Object.assign(draft, { title: heading ? heading[1].replace(/[*_`]/g, '').trim() : title, subject, topic, head, body: heading ? body.slice(heading[0].length) : body });
+    Object.assign(draft, { title: heading ? heading[1].replace(/[*_`]/g, '').trim() : title, subject, topic, head, old, body: heading ? body.slice(heading[0].length) : body });
     for (const name of [...FIELDS, 'body']) fields.querySelector(`#edit-${name}`).value = draft[name];
     changed();
   });
@@ -498,7 +540,13 @@ function showEditor(slug, note, key, left, release) {
       el('p', { textContent: theirs ? 'Here is the other version. Yours is still in the editor below. Copy over anything you want to keep, then choose one.' : 'Your version is still in the editor below.' }),
       ...(theirs ? [el('pre', { tabIndex: 0, textContent: theirs.text })] : []),
       el('div', { className: 'bar' },
-        el('button', { type: 'button', textContent: 'Save mine', onclick: () => { draft.sha = theirs?.sha; keepDraft(key, draft); save(); } }),
+        el('button', { type: 'button', textContent: 'Save mine', onclick: () => {
+          if (theirs) { // the edit did not show these lines, so the newest mark stays, and every name either version had
+            const { head, old, title } = parse({ slug, ...theirs });
+            Object.assign(draft, { head, old: [...draft.old, draft.was ?? '', ...old], was: title });
+          }
+          draft.sha = theirs?.sha; keepDraft(key, draft); save();
+        } }),
         ...(theirs ? [el('button', { type: 'button', className: 'plain', textContent: 'Keep the other version', onclick: () => {
           if (confirm('Throw away your unsaved edit and keep the other version?')) finish(slug, theirs, stored(key));
         } })] : [])));
@@ -523,7 +571,8 @@ function showEditor(slug, note, key, left, release) {
       } }),
       ...(slug && note ? [el('button', { type: 'button', className: 'plain delete', textContent: 'Delete note', onclick: remove })] : [])));
   const form = el('form', { id: 'editor', onsubmit: event => { event.preventDefault(); save(); } }, status, clash, fields);
-  say(kept(), unkept.has(key));
+  const wanted = !slug && unfinished && note.title && sameName(note.title) !== sameName(draft.title);
+  say(wanted ? `This is your unfinished new note. Save or cancel it first, then start "${note.title}".` : kept(), unkept.has(key));
   $('main').replaceChildren(backLink(), el('h1', { textContent: slug ? 'Edit note' : 'New note' }), form);
   return { takenOver };
 }

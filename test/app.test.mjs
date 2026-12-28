@@ -834,6 +834,108 @@ describe('app', { concurrency: 8 }, () => {
     assert.deepEqual(paths.filter(path => path.startsWith('/repos/') && !path.includes('/contents/files/dot.gif')), []);
   });
 
+  test('a link opens its note; code, formulas and ordinary links are left alone', async t => {
+    const { github, device } = await start(t);
+    const files = github.libraries['me/notes'].files;
+    files['notes/links.md'] = note('Links', 'Basics', 'See [[Recall]], [[ OVERfitting ]] and [[Nowhere yet]].\n\n`df[["a"]]` and $x[[1]]$ and [[site]](https://example.com)\n\n```python\nnp.array([["b"]])\n```\n\n| table |\n|---|\n| [[Recall]] |');
+    files['notes/join.md'] = note('Join', 'SQL', 'One');
+    files['notes/join-2.md'] = note('join', 'Pandas', 'Two');
+    files['notes/both.md'] = note('Both', 'Basics', 'Look at [[Join]].');
+    const page = await device(PHONE);
+    await signIn(page, github.url);
+    await open(page, 'Links');
+    assert.deepEqual(await page.locator('article a').evaluateAll(all => all.map(a => [a.textContent, a.getAttribute('href'), a.className, a.target])), [
+      ['Recall', '#note/recall', '', ''], ['OVERfitting', '#note/overfitting', '', ''], ['Nowhere yet', '#new/Nowhere%20yet', 'missing', ''],
+      ['[site]', 'https://example.com', '', '_blank'], ['Recall', '#note/recall', '', '']]);
+    assert.equal(await page.locator('article code').first().innerText(), 'df[["a"]]');
+    await page.click('article a:text-is("Recall")');
+    await page.locator('main h1', { hasText: 'Recall' }).waitFor();
+    await page.goBack();
+
+    await page.click('main .back'); await open(page, 'Both'); // two notes with one name: the app asks
+    await page.click('article a');
+    await page.locator('main p', { hasText: 'Which one do you mean?' }).waitFor();
+    assert.deepEqual(await page.locator('main li').allInnerTexts(), ['Join (Machine learning, SQL)', 'join (Machine learning, Pandas)']);
+    await page.click('main li >> nth=1 >> a');
+    await page.locator('article', { hasText: 'Two' }).waitFor();
+  });
+
+  test('after a rename old links still open the note, and no other note changes', async t => {
+    const { github, device, text } = await start(t);
+    const files = github.libraries['me/notes'].files;
+    files['notes/links.md'] = note('Links', 'Basics', 'See [[Recall]] or [[recall   (r)]].');
+    const others = () => JSON.stringify(Object.entries(files).filter(([path]) => path !== 'notes/recall.md').map(([path, data]) => [path, shaOf(data)]));
+    const before = others();
+    const page = await device();
+    await signIn(page, github.url);
+    const rename = async (from, to) => { await open(page, from); await page.click('main a.button'); await page.fill('#edit-title', to); await save(page); await page.locator('main h1', { hasText: to }).waitFor(); };
+    await rename('Recall', 'Recall (R)'); // brackets like these are fine
+    await rename('Recall (R)', 'Sensitivity');
+    assert.match(text('recall'), /^old-names: \["Recall \(R\)","Recall"\]$|^old-names: \["Recall","Recall \(R\)"\]$/m);
+    assert.equal(others(), before);
+    await page.reload();
+    await open(page, 'Links');
+    assert.deepEqual(await page.locator('article a').evaluateAll(all => all.map(a => a.getAttribute('href'))), ['#note/recall', '#note/recall']);
+    await page.click('article a');
+    await page.locator('main h1', { hasText: 'Sensitivity' }).waitFor();
+
+    await rename('Sensitivity', 'Recall'); // back to an old name: a note does not keep its present name as an old one
+    assert.match(text('recall'), /^old-names: \["Recall \(R\)","Sensitivity"\]$/m);
+    files['notes/new.md'] = note('Sensitivity', 'Basics', 'A new note with that old name');
+    files['notes/links.md'] = note('Links', 'Basics', 'See [[Sensitivity]].');
+    await page.reload(); await open(page, 'Links'); await page.click('article a'); // the note that has the name now goes first
+    await page.locator('article', { hasText: 'A new note with that old name' }).waitFor();
+
+    await open(page, 'Overfitting'); await page.click('main a.button'); await page.fill('#edit-title', 'What [[ ]] does'); await save(page);
+    await says(page, 'cannot contain [ or ]');
+    assert.match(text('overfitting'), /^title: Overfitting$/m);
+  });
+
+  test('"Save mine" keeps the newest mark, and every name either device gave the note', async t => {
+    const { github, device, text } = await start(t);
+    const files = github.libraries['me/notes'].files;
+    const [pc, phone] = [await device(), await device(PHONE)];
+    await signIn(pc, github.url); await signIn(phone, github.url);
+    await edit(phone, 'Overfitting', 'Written on the phone'); await phone.fill('#edit-title', 'Fits too well');
+    await phone.evaluate(() => { const key = 'draft:me/notes:overfitting', draft = JSON.parse(localStorage[key]); delete draft.was; delete draft.old; localStorage[key] = JSON.stringify(draft); });
+    await phone.reload(); // the same as an edit from before the app knew old names
+    await phone.locator('#edit-body').waitFor();
+    await open(pc, 'Overfitting'); await pc.click('main a.button'); await pc.fill('#edit-title', 'Overfit'); await save(pc);
+    await pc.locator('main h1', { hasText: 'Overfit' }).waitFor();
+    files['notes/overfitting.md'] = Buffer.from(text('overfitting').replace('mark: rusty', 'mark: know it'));
+    await save(phone); await phone.click('button:text-is("Save mine")');
+    await phone.locator('main h1', { hasText: 'Fits too well' }).waitFor();
+    assert.match(text('overfitting'), /^mark: know it$/m);
+    assert.match(text('overfitting'), /^old-names: \["Overfitting","Overfit"\]$/m);
+    assert.match(text('overfitting'), /Written on the phone/);
+  });
+
+  test('a missing name starts a note, keeps an unfinished one, and finds a note made meanwhile', async t => {
+    const { github, device, text } = await start(t);
+    const files = github.libraries['me/notes'].files;
+    files['notes/links.md'] = note('Links', 'Basics', '[[Lasso]] and [[Ridge]]');
+    const count = Object.keys(files).length, page = await device(PHONE);
+    await signIn(page, github.url);
+    const press = async name => { await page.evaluate(() => { location.hash = '#note/links'; }); await page.click(`article a:text-is("${name}")`); };
+    await press('Lasso');
+    await page.locator('#edit-title').waitFor();
+    assert.equal(await page.inputValue('#edit-title'), 'Lasso');
+    await press('Ridge'); // nothing was typed, so nothing is left behind
+    await page.waitForFunction(() => document.getElementById('edit-title')?.value === 'Ridge');
+    await page.fill('#edit-body', 'Half written');
+    await press('Lasso');
+    await says(page, 'This is your unfinished new note. Save or cancel it first, then start "Lasso".');
+    assert.deepEqual([await page.inputValue('#edit-title'), await page.inputValue('#edit-body')], ['Ridge', 'Half written']);
+    assert.equal(Object.keys(files).length, count); // nothing was saved by itself
+
+    await page.evaluate(() => { location.hash = '#note/links'; });
+    await page.locator('article a').first().waitFor();
+    files['notes/lasso.md'] = note('Lasso', 'Regression', 'Made on the PC');
+    await page.click('article a:text-is("Lasso")');
+    await page.locator('article', { hasText: 'Made on the PC' }).waitFor();
+    assert.equal(text('lasso-2'), undefined);
+  });
+
   test('a script hidden in a note does not run, and nothing can be sent elsewhere', async t => {
     const { github, device } = await start(t);
     const page = await device();
