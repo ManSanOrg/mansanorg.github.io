@@ -16,6 +16,20 @@ let library = null, repo = '', notes = new Map(), fetched = new Map(), loadError
 
 const FIELDS = ['title', 'subject', 'topic'];
 
+// The app writes old-names: ["One","Two"]. Typed by hand it may also be One, Two or a line for each.
+function splitHead(head) {
+  const names = [], others = [];
+  let mine = false;
+  for (const line of head) {
+    const first = line.startsWith('old-names:');
+    mine = first || (mine && /^\s*- |^\s+\S/.test(line));
+    if (!mine) { others.push(line); continue; }
+    const value = line.replace(/^old-names:|^\s*- /, '').trim();
+    try { names.push(...JSON.parse(value).map(String)); } catch { names.push(...(first ? value.replace(/^\[|\]$/g, '').split(',') : [value])); }
+  }
+  return { others, names: names.map(n => n.trim().replace(/^(["'])(.*)\1$/, '$2')).filter(Boolean) };
+}
+
 function parse({ slug, text, sha, cut }) {
   text = text.replace(/^\uFEFF/, ''); // Windows programs may add this invisible mark
   const found = /^---\r?\n(?=[\w-]+:)([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/.exec(text);
@@ -24,18 +38,15 @@ function parse({ slug, text, sha, cut }) {
     const value = head.find(line => line.startsWith(name + ':'))?.slice(name.length + 1).trim() ?? '';
     try { return value.startsWith('"') ? String(JSON.parse(value)) : value; } catch { return value; }
   };
-  const old = get('old-names');
-  let names;
-  try { names = JSON.parse(old).map(String); } catch { names = old.split(','); } // typed by hand
   return {
-    slug, sha, cut, head, old: names.map(n => n.trim()).filter(Boolean), body: text.slice(found?.[0].length ?? 0).replace(/^(?:[ \t]*\r?\n)+|\s+$/g, ''),
+    slug, sha, cut, head, old: splitHead(head).names, body: text.slice(found?.[0].length ?? 0).replace(/^(?:[ \t]*\r?\n)+|\s+$/g, ''),
     title: get('title') || slug, subject: get('subject'), topic: get('topic'), mark: get('mark'),
   };
 }
 
 function build(note) {
   const quote = v => (/[:#"'[\]{}]|^[-?!&*|>%@`]/.test(v) ? JSON.stringify(v) : v);
-  const others = note.head.filter(line => ![...FIELDS, 'old-names'].some(name => line.startsWith(name + ':')));
+  const others = splitHead(note.head).others.filter(line => !FIELDS.some(name => line.startsWith(name + ':')));
   const known = new Set([sameName(note.title)]); // links to the names it had before must keep working
   const old = [...note.old, note.was ?? ''].filter(n => n.trim() && !known.has(sameName(n)) && known.add(sameName(n)));
   return ['---', ...FIELDS.map(name => `${name}: ${quote(note[name].trim())}`), ...others, ...(old.length ? [`old-names: ${JSON.stringify(old)}`] : []), '---', '', note.body.replace(/^(?:[ \t]*\n)+|\s+$/g, ''), ''].join('\n');
@@ -53,21 +64,23 @@ function notesNamed(name) {
 
 const noteLink = note => `#note/${encodeURIComponent(note.slug)}`;
 
+let presses = 0;
 function linkTo(name) {
   const found = notesNamed(name);
   if (found.length) return el('a', { textContent: name, href: found.length > 1 ? `#which/${encodeURIComponent(name)}` : noteLink(found[0]) });
   return el('a', { textContent: name, className: 'missing', title: 'Not written yet. Press to start this note.', href: `#new/${encodeURIComponent(name)}`, onclick: async event => {
     event.preventDefault();
-    const { href } = event.currentTarget, here = location.href;
+    const link = event.currentTarget, here = location.href, press = ++presses;
+    if (link.nextElementSibling?.role !== 'status') link.after(el('small', { role: 'status', className: 'quiet', textContent: ' Checking…' }));
     await refresh(); // the other device may have made it meanwhile
-    if (location.href === here) location.href = notesNamed(name).length ? linkTo(name).href : href;
+    if (press === presses && location.href === here) location.href = notesNamed(name).length ? linkTo(name).href : link.href;
   } });
 }
 
 function showWhich(name) {
   $('main').replaceChildren(backLink(), el('h1', { textContent: name }),
     el('p', { textContent: 'More than one note has this name. Which one do you mean?' }),
-    el('ul', {}, ...notesNamed(name).map(n => el('li', {}, el('a', { href: noteLink(n), textContent: n.title }), ` (${[n.subject, n.topic].filter(Boolean).join(', ') || 'no subject'})`))));
+    el('ul', { className: 'choices' }, ...notesNamed(name).map(n => el('li', {}, el('a', { href: noteLink(n), textContent: `${n.title} (${[n.subject, n.topic].filter(Boolean).join(', ') || 'no subject'})` })))));
 }
 
 // ---- Drafts: kept on this device until GitHub confirms the save ----
@@ -208,9 +221,11 @@ function show() {
   const [page, slug] = route();
   const note = notes.get(slug);
   $('app').dataset.page = page;
-  if (page === 'new') openEditor('', slug);
+  const named = ['new', 'which'].includes(page) && slug ? notesNamed(slug).length : 0;
+  if (named && (page === 'new' ? !readDraft('') : named === 1)) location.replace(linkTo(slug).href); // that note is there by now
+  else if (page === 'new') openEditor('', slug);
   else if (page === 'edit' && canEdit(slug)) openEditor(slug);
-  else if (page === 'which' && notesNamed(slug).length) showWhich(slug);
+  else if (named) showWhich(slug);
   else if (note) showNote(note);
   else $('main').replaceChildren(backLink(), el('p', { className: 'quiet', textContent: page ? 'This note is not here.' : 'Choose a note from the list.' }));
 }
@@ -406,7 +421,8 @@ function showEditor(slug, note, key, left, release) {
   const home = library;
   left.addEventListener('abort', () => { if (!saving.has(key)) release(); });
   const unfinished = readDraft(slug);
-  const draft = { old: [], was: slug && note?.title, ...(unfinished ?? note) }; // `was`: the title in the version this edit replaces
+  // `was` is the title in the version this edit replaces. Edits from before the app knew old names have neither of the two.
+  const draft = { old: splitHead(unfinished?.head ?? []).names, was: slug && note?.title, ...(unfinished ?? note) };
   const status = el('p', { role: 'status' });
   const clash = el('section', { className: 'clash', hidden: true });
   const fields = el('fieldset');
@@ -572,7 +588,9 @@ function showEditor(slug, note, key, left, release) {
       ...(slug && note ? [el('button', { type: 'button', className: 'plain delete', textContent: 'Delete note', onclick: remove })] : [])));
   const form = el('form', { id: 'editor', onsubmit: event => { event.preventDefault(); save(); } }, status, clash, fields);
   const wanted = !slug && unfinished && note.title && sameName(note.title) !== sameName(draft.title);
-  say(wanted ? `This is your unfinished new note. Save or cancel it first, then start "${note.title}".` : kept(), unkept.has(key));
+  const unsure = !slug && note.title && loadError;
+  say(wanted ? `This is your unfinished new note. Save or cancel it first, then start "${note.title}".`
+    : unsure ? `${loadError} So the app could not check whether this note already exists on another device.` : kept(), unkept.has(key) || unsure);
   $('main').replaceChildren(backLink(), el('h1', { textContent: slug ? 'Edit note' : 'New note' }), form);
   return { takenOver };
 }

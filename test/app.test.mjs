@@ -65,6 +65,10 @@ async function holdLoad(page, late = route => route.continue()) { // the next lo
   await page.route('**/graphql', async route => { await held; await late(route); }, { times: 1 });
   return answer;
 }
+async function beforeOldNames(page, slug) { // makes the unsaved edit look like one from before the app knew old names
+  await page.evaluate(key => { const draft = JSON.parse(localStorage[key]); delete draft.was; delete draft.old; localStorage[key] = JSON.stringify(draft); }, `draft:me/notes:${slug}`);
+  await page.reload(); await page.locator('#edit-body').waitFor();
+}
 const comeBack = page => page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
 
 describe('app', { concurrency: 8 }, () => {
@@ -856,8 +860,13 @@ describe('app', { concurrency: 8 }, () => {
     await page.click('article a');
     await page.locator('main p', { hasText: 'Which one do you mean?' }).waitFor();
     assert.deepEqual(await page.locator('main li').allInnerTexts(), ['Join (Machine learning, SQL)', 'join (Machine learning, Pandas)']);
+    assert.ok((await page.locator('main li a').first().boundingBox()).height >= 44);
     await page.click('main li >> nth=1 >> a');
     await page.locator('article', { hasText: 'Two' }).waitFor();
+    files['notes/join.md'] = note('Join (SQL)', 'SQL', 'One');
+    await comeBack(page); await page.locator('#list a', { hasText: 'Join (SQL)' }).waitFor({ state: 'attached' });
+    await page.evaluate(() => { location.hash = '#which/Join'; }); // only one has the name now, so there is nothing to ask
+    await page.waitForURL('**/#note/join-2');
   });
 
   test('after a rename old links still open the note, and no other note changes', async t => {
@@ -897,17 +906,62 @@ describe('app', { concurrency: 8 }, () => {
     const [pc, phone] = [await device(), await device(PHONE)];
     await signIn(pc, github.url); await signIn(phone, github.url);
     await edit(phone, 'Overfitting', 'Written on the phone'); await phone.fill('#edit-title', 'Fits too well');
-    await phone.evaluate(() => { const key = 'draft:me/notes:overfitting', draft = JSON.parse(localStorage[key]); delete draft.was; delete draft.old; localStorage[key] = JSON.stringify(draft); });
-    await phone.reload(); // the same as an edit from before the app knew old names
-    await phone.locator('#edit-body').waitFor();
-    await open(pc, 'Overfitting'); await pc.click('main a.button'); await pc.fill('#edit-title', 'Overfit'); await save(pc);
-    await pc.locator('main h1', { hasText: 'Overfit' }).waitFor();
+    await beforeOldNames(phone, 'overfitting');
+    for (const [from, to] of [['Overfitting', 'Overfit'], ['Overfit', 'Too close a fit']]) {
+      await open(pc, from); await pc.click('main a.button'); await pc.fill('#edit-title', to); await save(pc);
+      await pc.locator('main h1', { hasText: to }).waitFor();
+    }
     files['notes/overfitting.md'] = Buffer.from(text('overfitting').replace('mark: rusty', 'mark: know it'));
     await save(phone); await phone.click('button:text-is("Save mine")');
     await phone.locator('main h1', { hasText: 'Fits too well' }).waitFor();
     assert.match(text('overfitting'), /^mark: know it$/m);
-    assert.match(text('overfitting'), /^old-names: \["Overfitting","Overfit"\]$/m);
+    assert.match(text('overfitting'), /^old-names: \["Overfitting","Overfit","Too close a fit"\]$/m);
     assert.match(text('overfitting'), /Written on the phone/);
+  });
+
+  test('old names stay in an edit from before the app knew them, and in every form typed by hand', async t => {
+    const { github, device, text } = await start(t);
+    const files = github.libraries['me/notes'].files;
+    const forms = { a: 'old-names: ["One, two","Three"]', b: "old-names: [One, 'Three']", c: 'old-names:\n  - "One"\n  - Three', d: 'old-names: One\nold-names: Three', e: 'old-names:\n- One\n- Three' };
+    for (const [slug, line] of Object.entries(forms)) files[`notes/${slug}.md`] = note(`Form ${slug}`, 'Basics', 'Text', `${line}\nmark: rusty\n`);
+    const page = await device();
+    await signIn(page, github.url);
+    for (const slug of Object.keys(forms)) {
+      await edit(page, `Form ${slug}`, 'New text'); await beforeOldNames(page, slug); await save(page);
+      await page.locator('article', { hasText: 'New text' }).waitFor();
+      assert.equal(text(slug), `---\ntitle: Form ${slug}\nsubject: Machine learning\ntopic: Basics\nmark: rusty\nold-names: ["${slug === 'a' ? 'One, two' : 'One'}","Three"]\n---\n\nNew text\n`);
+    }
+  });
+
+  test('pressing a missing name on a bad connection shows that it works, and says what it could not check', async t => {
+    const { github, device } = await start(t);
+    const files = github.libraries['me/notes'].files;
+    files['notes/links.md'] = note('Links', 'Basics', '[[Lasso]] and [[Ridge]]');
+    const page = await device(PHONE);
+    await signIn(page, github.url);
+    await open(page, 'Links');
+    const answers = []; // one rule for both loads, because the tool frees all waiting ones when the last rule is used up
+    await page.route('**/graphql', async route => { await new Promise(done => { answers.push(done); }); await route.continue(); });
+    await page.click('article a:text-is("Lasso")');
+    await page.locator('article [role=status]', { hasText: 'Checking…' }).waitFor();
+    await page.click('article a:text-is("Ridge")'); // the last press counts
+    answers[0]();
+    await page.locator('article [role=status]').first().waitFor({ state: 'detached' });
+    assert.equal(new URL(page.url()).hash, '#note/links');
+    answers[1]();
+    await page.waitForFunction(() => document.getElementById('edit-title')?.value === 'Ridge');
+    await page.unroute('**/graphql');
+
+    await page.evaluate(() => { location.hash = '#note/links'; });
+    await page.locator('article a').first().waitFor();
+    await page.route('**/graphql', route => route.abort());
+    await page.click('article a:text-is("Lasso")');
+    await says(page, 'could not check whether this note already exists');
+    await page.unroute('**/graphql');
+
+    files['notes/lasso.md'] = note('Lasso', 'Regression', 'Made on the PC');
+    await page.reload(); // still at the address of the new note, but that note is there by now
+    await page.locator('article', { hasText: 'Made on the PC' }).waitFor();
   });
 
   test('a missing name starts a note, keeps an unfinished one, and finds a note made meanwhile', async t => {
