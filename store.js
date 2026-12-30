@@ -11,7 +11,7 @@ const decode = base64 => new TextDecoder().decode(Uint8Array.from(atob(base64.re
 
 // GitHub names the whole folder by a hash too (its oid), so asking for that alone tells whether anything changed.
 const query = more => `query($owner: String!, $name: String!) {
-  repository(owner: $owner, name: $name) { isPrivate object(expression: "HEAD:notes") { oid ${more} } }
+  repository(owner: $owner, name: $name) { isPrivate object(expression: "HEAD:notes") { oid ${more} } head: object(expression: "HEAD") { ... on Commit { committedDate } } }
 }`;
 const LOOK = query(''), LOAD = query('... on Tree { entries { name object { ... on Blob { oid text isTruncated } } } }');
 
@@ -50,10 +50,15 @@ export function openLibrary(repo, key) {
 
   const contents = path => `/repos/${repo}/contents/${path.split('/').map(encodeURIComponent).join('/')}`;
 
-  // Every note in one request. With the `state` of an earlier answer it first asks for a few bytes, and returns null when nothing changed since.
+  // Right after a save, GitHub may still answer from a copy that does not have it. Such an answer is older than the save, by GitHub's own clock.
+  let saved = NaN, until = 0; // for a minute only, in case a change was sent with a wrong clock
+  const keepTime = commit => { saved = Date.parse(commit?.committer?.date); until = Date.now() + 60000; };
+
+  // Every note in one request. With the `state` of an earlier answer it first asks for a few bytes. Returns null when there is nothing newer.
   async function load(state) {
     if (state && state === (await look(LOOK)).state) return null;
-    return look(LOAD);
+    const found = await look(LOAD);
+    return found.time < saved && Date.now() < until ? null : found;
   }
 
   async function look(query) {
@@ -61,9 +66,9 @@ export function openLibrary(repo, key) {
     const { data, errors } = await call('/graphql', { method: 'POST', body: JSON.stringify({ query, variables: { owner, name } }) });
     if (isLimit(errors?.[0]?.message)) throw new Error(SLOW_DOWN);
     if (errors || !data.repository) throw new Error(`GitHub can't open ${repo}. Check the name, and that the key covers this repository. (${errors?.[0]?.message})`);
-    const { isPrivate, object } = data.repository, entries = object?.entries ?? [];
+    const { isPrivate, object, head } = data.repository, entries = object?.entries ?? [];
     return {
-      isPrivate, state: object && `${isPrivate} ${object.oid}`,
+      isPrivate, state: object && `${isPrivate} ${object.oid}`, time: Date.parse(head?.committedDate),
       notes: entries.filter(e => e.name.endsWith('.md') && e.object?.text != null)
         .map(e => ({ slug: e.name.slice(0, -3), text: e.object.text, sha: e.object.oid, cut: e.object.isTruncated })),
     };
@@ -92,7 +97,9 @@ export function openLibrary(repo, key) {
     for (let attempt = 1; ; attempt++) {
       try {
         const body = JSON.stringify({ message: `${sha ? 'Update' : 'Add'} ${slug}`, content, sha });
-        return (await call(contents(`notes/${slug}.md`), { method: 'PUT', body })).content.sha;
+        const done = await call(contents(`notes/${slug}.md`), { method: 'PUT', body });
+        keepTime(done.commit);
+        return done.content.sha;
       } catch (e) {
         if (![404, 409, 422].includes(e.status)) throw e;
         const theirs = await read(slug);
@@ -108,13 +115,13 @@ export function openLibrary(repo, key) {
   async function remove(slug, sha) {
     for (let attempt = 1; ; attempt++) {
       try {
-        await call(contents(`notes/${slug}.md`), { method: 'DELETE', body: JSON.stringify({ message: `Delete ${slug}`, sha }) });
+        keepTime((await call(contents(`notes/${slug}.md`), { method: 'DELETE', body: JSON.stringify({ message: `Delete ${slug}`, sha }) })).commit);
         return;
       } catch (e) {
         if (![404, 409, 422].includes(e.status)) throw e;
         const theirs = await find(`notes/${slug}.md`);
         if (!theirs) { // already gone, or hidden from this key
-          if ((await load()).notes.some(note => note.slug === slug)) throw e;
+          if ((await look(LOAD)).notes.some(note => note.slug === slug)) throw e;
           return;
         }
         if (theirs.sha !== sha) throw Object.assign(new Error('This note was changed after this edit began, so it was not deleted. Save or cancel your edit, look at the newest version, then try again.'), { changed: true });

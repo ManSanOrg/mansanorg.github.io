@@ -1,5 +1,5 @@
-import { openLibrary, versionOf } from './store.js?v=6b323c5a';
-import { SMALL, belowHeight, dot, drawWeb, fitsIn } from './web.js?v=58db8e9f';
+import { openLibrary, versionOf } from './store.js?v=ae0a2312';
+import { SMALL, belowHeight, dot, drawWeb, fitsIn, roomFor } from './web.js?v=c2b015a7';
 const { marked, DOMPurify, katex } = globalThis;
 
 const $ = id => document.getElementById(id);
@@ -51,7 +51,7 @@ function parse({ slug, text, sha, cut }) {
 }
 
 function build(note) {
-  const quote = v => (/[:#"'[\]{}]|^[-?!&*|>%@`]/.test(v) ? JSON.stringify(v) : v);
+  const quote = v => (/[:#"'[\]{}\r\n]|^[-?!&*|>%@`]/.test(v) ? JSON.stringify(v) : v);
   const others = splitHead(note.head).others.filter(line => !FIELDS.some(name => line.startsWith(name + ':')));
   const known = new Set([sameName(note.title)]); // links to the names it had before must keep working
   const old = [...note.old, note.was ?? ''].filter(n => n.trim() && !known.has(sameName(n)) && known.add(sameName(n)));
@@ -70,8 +70,8 @@ function withMark(note, mark) {
 const sameName = name => name.normalize().toLowerCase().replace(/\s+/g, ' ').trim();
 
 // A note that has the name now goes before notes that had it earlier.
-function notesNamed(name) {
-  const all = [...notes.values()], wanted = sameName(name), now = all.filter(n => sameName(n.title) === wanted);
+function notesNamed(name, some = notes) {
+  const all = [...some.values()], wanted = sameName(name), now = all.filter(n => sameName(n.title) === wanted);
   return now.length ? now : all.filter(n => n.old.some(old => sameName(old) === wanted));
 }
 
@@ -227,23 +227,28 @@ async function ask(mine) {
 }
 
 // Draws only what changed, so that nothing moves, and nothing selected or focused gets lost, while you read.
-const namesOf = some => JSON.stringify([...some.values()].map(n => [n.slug, n.title, n.old]));
+const linksOf = (note, some) => JSON.stringify((linksIn.get(note) ?? []).map(name => notesNamed(name, some).map(n => n.slug))); // where the links in its text lead
 function showNews(old, newMessage) {
   const changed = old.size !== notes.size || [...notes].some(([slug, note]) => old.get(slug) !== note);
   if (!changed && !newMessage) return;
   drawList();
-  if ($('editor')) return;
+  if ($('editor') || $('waiting')) return;
   const [page, slug] = route(), note = notes.get(slug), was = old.get(slug);
-  if (page !== 'note' || !note || !was || withMark(note, '') !== withMark(was, '') || namesOf(old) !== namesOf(notes)) return show();
-  swap('aside', ...webOf(note));
+  if (page !== 'note' || !note || !was || withMark(note, '') !== withMark(was, '') || linksOf(was, old) !== linksOf(was, notes)) return show();
+  swap('aside', webOf(note));
   if (note !== was) swap('.marks', markButtons(note));
 }
 
-function swap(part, ...fresh) { // the keyboard stays where it was
-  const old = $('main').querySelector(part), at = old ? [...old.querySelectorAll('a, button')].indexOf(document.activeElement) : -1;
-  old?.replaceWith(...fresh);
-  if (at >= 0) fresh[0]?.querySelectorAll('a, button')[at]?.focus({ preventScroll: true });
+function swap(part, fresh) {
+  const old = $('main').querySelector(part), at = focusIn(old);
+  old?.replaceWith(fresh);
+  focusAgain(fresh, at);
 }
+
+// What is drawn again gets the keyboard back on the same link or button.
+const targetOf = node => node.getAttribute('href') ?? node.textContent;
+const focusIn = part => (part?.contains(document.activeElement) ? targetOf(document.activeElement) : null);
+const focusAgain = (part, at) => at !== null && [...part.querySelectorAll('a, button')].find(node => targetOf(node) === at)?.focus({ preventScroll: true });
 
 // While the app is on the screen it looks for news from the other device: every 15 seconds, and less often while GitHub can't be reached.
 let nextLook;
@@ -281,9 +286,9 @@ function drawList() {
     if ([noteLink(n), editLink(n.slug)].includes(location.hash)) link.setAttribute('aria-current', 'page');
     list.push(link);
   }
-  const at = $('list').contains(document.activeElement) && document.activeElement.getAttribute('href');
+  const at = focusIn($('list'));
   $('list').replaceChildren(...list);
-  if (at) list.find(entry => entry.getAttribute('href') === at)?.focus({ preventScroll: true }); // the keyboard stays where it was
+  focusAgain($('list'), at);
   $('map-link')?.setAttribute('aria-current', route()[0] === 'map' ? 'page' : 'false'); // for some minutes after an update a browser may still have the old page
 
   const message = loadError || (isPublic && 'Anyone can read this library. Make the repository private on GitHub.')
@@ -424,7 +429,7 @@ function showNote(note) {
     ...(unsaved ? [el('p', { className: 'warn', textContent: 'You have an unsaved edit of this note. Below is the last saved version.' })] : []),
     el('h1', { textContent: note.title }),
     ...(note.cut ? [] : [markButtons(note)]),
-    el('div', { className: 'beside' }, el('article', {}, page), ...webOf(note)));
+    el('div', { className: 'beside' }, el('article', {}, page), webOf(note)));
 }
 
 // ---- What I know: the marks and the map ----
@@ -451,7 +456,7 @@ function markButtons(note, problem = '') {
     if (saved && (!newest || loadError)) refresh();
     if (saved && newest && (page === 'map' || (here && withMark(saved, '') !== withMark(note, '')))) return show(); // the text is newer too
     if (page !== 'note' || !notes.has(open)) return;
-    swap('aside', ...webOf(notes.get(open))); // only what shows marks, so the reader keeps their place
+    swap('aside', webOf(notes.get(open))); // only what shows marks, so the reader keeps their place
     if (open !== slug) return;
     const fresh = markButtons(notes.get(slug), here ? words : '');
     $('main').querySelector('.marks')?.replaceWith(fresh);
@@ -476,9 +481,8 @@ async function saveMark(library, note, mark) {
 
 function webOf(note) { // this note and the ones linked with it, shown beside it on wide screens and below it on others
   const lines = linked().filter(pair => pair.includes(note)), near = [note, ...lines.flat().filter(n => n !== note)];
-  if (!lines.length) return [];
-  return [el('aside', {}, el('h2', { textContent: 'Linked notes' }),
-    drawWeb(near, lines, { width: 280, height: 160 + 44 * lines.length, label: 'Linked notes', here: note, linkTo: noteLink }))];
+  return el('aside', { hidden: !lines.length }, el('h2', { textContent: 'Linked notes' }),
+    drawWeb(near, lines, { width: 280, height: Math.max(160 + 44 * lines.length, roomFor(near, 280)), label: 'Linked notes', here: note, linkTo: noteLink }));
 }
 
 const screen = () => [document.documentElement.clientWidth, document.documentElement.clientHeight]; // unlike innerHeight, this stays the same when a phone hides its address bar
@@ -506,7 +510,7 @@ function showMap(address) {
     const scale = scaleFor(need) ?? 1, width = Math.round(wide / scale);
     return drawWeb(items, pairs, { width, height: Math.round(Math.max(need(width), room / scale)), linkTo: item => (item.notes ? `#map/${encodeURIComponent(item.key)}` : noteLink(item)), ...props });
   };
-  const forNotes = some => width => Math.max(110, some.length * 17000 / width);
+  const forNotes = some => width => Math.max(110, some.length * 17000 / width, roomFor(some, width));
   const pairsOf = endOf => { // the lines between what the notes belong to, each once
     const pairs = lines.map(pair => pair.map(endOf)).filter(([a, b]) => a !== b);
     return pairs.filter(([a, b], i) => pairs.findIndex(pair => pair.includes(a) && pair.includes(b)) === i);
@@ -520,7 +524,8 @@ function showMap(address) {
     const radius = width => Math.max(47, Math.min(64, width / 6)), big = width => { const size = 2 * radius(width) + 16; return Math.max(size, topics.size * size ** 2 * 2.6 / width); };
     const scale = scaleFor(big), r = scale && Math.floor(radius(wide / scale)), inside = !!scale && [...topics.values()].every(some => fitsIn(nameOf(some), r));
     const bubbles = new Map([...topics].map(([key, some]) => [key, { key, title: nameOf(some), notes: some, inside, r: inside ? r : SMALL.r }]));
-    return web(inside ? big : width => Math.max(SMALL.high, topics.size * SMALL.wide * SMALL.high * 1.5 / width), [...bubbles.values()], pairsOf(n => bubbles.get(keyOf(n))), { label: 'Topics and their links', keep: 'topics' });
+    const items = [...bubbles.values()], small = width => Math.max(topics.size * SMALL.wide * SMALL.high * 1.5 / width, roomFor(items, width));
+    return web(inside ? big : small, items, pairsOf(n => bubbles.get(keyOf(n))), { label: 'Topics and their links', keep: 'topics' });
   };
 
   const parts = [one ? el('a', { className: 'back up', href: '#map', textContent: '‹ What I know' }) : backLink(), el('h1', { textContent: one ? nameOf(one) : 'What I know' })];
@@ -532,7 +537,7 @@ function showMap(address) {
     parts.push(el('div', { className: 'marks views', role: 'group', ariaLabel: 'How to show your notes' }, ...Object.entries(VIEWS).map(([name, textContent]) => el('button', { type: 'button', textContent, ariaPressed: String(name === shown), onclick: () => {
       view = name; try { localStorage.setItem('view', name); } catch { /* no room: chosen again next time */ }
       if (address) history.replaceState(null, '', '#map');
-      show(); $('main').querySelector('.views [aria-pressed=true]').focus({ preventScroll: true });
+      show();
     } }))),
     shown === 'topics' ? allTopics() : web(forNotes(all), all, lines, { label: 'All notes and their links', keep: 'web' }),
     el('table', { className: 'totals' },
@@ -544,9 +549,9 @@ function showMap(address) {
       return some.length ? [el('h2', {}, dot(mark), `${MARKS[mark]} (${some.length})`), el('ul', { className: 'choices' }, ...some.map(n => el('li', {}, el('a', { href: noteLink(n), textContent: n.title }))))] : [];
     }));
   }
-  const at = $('main').contains(document.activeElement) && document.activeElement.getAttribute('href');
+  const at = focusIn($('main'));
   $('main').replaceChildren(...parts); // all at once, so the reader keeps their place
-  if (at) [...$('main').querySelectorAll('a')].find(link => link.getAttribute('href') === at)?.focus({ preventScroll: true });
+  focusAgain($('main'), at);
 }
 
 // ---- Adding files ----
@@ -604,7 +609,7 @@ async function openEditor(slug, title = '') {
       return await navigator.locks.request(key, options, async lock => {
         if (!lock) return 'busy';
         if (waited && before === saves) { // another tab had it and may have saved a newer version
-          try { const loaded = await library.load(); if (!left.signal.aborted) take(loaded); } catch { /* a clash would show it later */ }
+          try { const loaded = await library.load(); if (loaded && !left.signal.aborted) take(loaded); } catch { /* a clash would show it later */ }
         }
         if (left.signal.aborted || lost) return;
         const note = slug ? notes.get(slug) : { ...BLANK, title };
@@ -623,7 +628,7 @@ async function openEditor(slug, title = '') {
   if (await ask({ ifAvailable: true }) !== 'busy' || left.signal.aborted) return;
   const mine = saving.has(key);
   $('main').replaceChildren(backLink(), el('h1', { textContent: 'One moment' }),
-    el('p', { role: 'status', textContent: `${mine ? 'Your last edit is still being saved.' : 'This is being edited in another tab, or still being saved there.'} It opens here as soon as that is done.` }),
+    el('p', { id: 'waiting', role: 'status', textContent: `${mine ? 'Your last edit is still being saved.' : 'This is being edited in another tab, or still being saved there.'} It opens here as soon as that is done.` }),
     ...(mine ? [] : [el('button', { type: 'button', textContent: 'Edit here instead', onclick: () => ask({ steal: true }) })]));
   ask({ signal: left.signal }, true);
 }

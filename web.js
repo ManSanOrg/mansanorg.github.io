@@ -19,6 +19,7 @@ const inLines = (title, most) => title.split(/\s+/).map(word => ([...word].lengt
 }, []);
 
 // An item is a note, or a topic: { key, title, notes, r, inside }. A big bubble has its name `inside`, a small one below it.
+// Its room (`sizeOf`) is also where it can be pressed. No two get the same room, so a press never opens another one.
 const roomIn = r => Math.floor((2 * r - 16) / 7.3); // letters
 export const fitsIn = (title, r) => title.split(/\s+/).every(word => word.length <= roomIn(r)) && inLines(title, roomIn(r)).length <= 3;
 function rowsOf(item) {
@@ -27,10 +28,15 @@ function rowsOf(item) {
 }
 function sizeOf(item) {
   if (item.inside) return { wide: 2 * item.r + 14, up: item.r + 8, down: item.r + 8 };
-  const rows = rowsOf(item), name = 6.7 * Math.max(...rows.map(row => row.length)) + 8;
-  return item.notes ? { wide: Math.max(2 * item.r + 16, name), up: item.r + 9, down: item.r + 14 + 15 * rows.length } : { wide: name, up: 12, down: 12 + 15 * rows.length };
+  const rows = rowsOf(item), name = Math.max(44, 6.7 * Math.max(...rows.map(row => row.length)) + 8);
+  return item.notes ? { wide: Math.max(2 * item.r + 16, name), up: item.r + 9, down: item.r + 14 + 15 * rows.length } : { wide: name, up: 14, down: 15 + 15 * rows.length };
 }
-export const SMALL = { r: 22, wide: 106, high: 96 }; // the most room a small bubble with its name takes
+function rowsFor(sizes, width) { // when they stand in rows
+  const most = side => Math.max(...sizes.map(d => d[side]));
+  return { rows: Math.ceil(sizes.length / Math.max(1, Math.floor(width / most('wide')))), up: most('up'), down: most('down') };
+}
+export function roomFor(items, width) { const { rows, up, down } = rowsFor(items.map(sizeOf), width); return rows * (up + down); } // the least height a web needs
+export const SMALL = { r: 22, wide: 106, high: 97 }; // the most room a small bubble with its name takes
 
 const keepIn = (value, low, high) => Math.max(low, Math.min(high, value));
 const stay = (d, width, height) => { d.x = keepIn(d.x, d.wide / 2, width - d.wide / 2); d.y = keepIn(d.y, d.up, height - d.down); };
@@ -72,17 +78,27 @@ function addTo(there, d, friends, width, height) {
 
 // Moves titles and bubbles that cover each other apart.
 function settle(all, width, height) {
-  const rounds = Math.min(300, Math.ceil(2e7 / all.length ** 2)), longer = width > height ? 'x' : 'y';
-  for (let round = 0, moved = true; moved && round < rounds; round++) {
+  const rounds = Math.min(300, Math.ceil(2e7 / all.length ** 2));
+  let moved = true;
+  for (let round = 0; moved && round < rounds; round++) {
+    const forced = round % 60 > 40 && (round % 120 > 60 ? 'x' : 'y'); // the short way does not always have room, so now and then all go the same way
     moved = false;
     for (let i = 0; i < all.length; i++) for (let j = i + 1; j < all.length; j++) {
       const a = all[i], b = all[j], x = (a.wide + b.wide) / 2 - Math.abs(a.x - b.x), y = Math.min(a.y + a.down, b.y + b.down) - Math.max(a.y - a.up, b.y - b.up);
       if (x <= 0 || y <= 0) continue;
-      const axis = round > rounds / 2 ? longer : x < y ? 'x' : 'y', by = ((axis === 'x' ? x : y) + 1) / 2 * (a[axis] < b[axis] ? -1 : 1); // the short way does not always have room, so in the end the way that has more
+      const axis = forced || (x < y ? 'x' : 'y'), by = ((axis === 'x' ? x : y) + 1) / 2 * (a[axis] < b[axis] ? -1 : 1);
       a[axis] += by; b[axis] -= by; moved = true;
       stay(a, width, height); stay(b, width, height);
     }
   }
+  if (moved) inRows(all, width, height);
+}
+
+// When that finds no way: in rows, each as near as possible to where it was. `roomFor` made sure that they fit.
+function inRows(all, width, height) {
+  const { rows, up, down } = rowsFor(all, width), sorted = [...all].sort((a, b) => a.y - b.y);
+  for (let row = 0; row < rows; row++) sorted.splice(0, Math.ceil(sorted.length / (rows - row))).sort((a, b) => a.x - b.x)
+    .forEach((d, i, some) => { d.x = width * (i + 0.5) / some.length; d.y = height * (row + 0.5) / rows + (up - down) / 2; });
 }
 
 // A line that would run behind another dot or bubble bends around it. If there is no way around, it is drawn faintly.
@@ -143,17 +159,18 @@ export function drawWeb(items, lines, { width, height, label, here, linkTo, belo
   const sorted = below.map(item => [item, middle(item)]).sort((a, b) => a[1] - b[1]).map(([item]) => item);
   for (let row = 0; sorted.length; row++) {
     const some = sorted.splice(0, Math.max(1, across(width) - row % 2));
-    some.forEach((item, i) => Object.assign(dots.get(item), { x: width * (i + 0.5) / some.length, y: inside + row * SMALL.high + SMALL.r + 10 }));
+    some.forEach((item, i) => Object.assign(dots.get(item), { x: width * (i + 0.5) / some.length, y: inside + row * SMALL.high + dots.get(item).up }));
   }
   for (const d of all) { d.x = Math.round(d.x); d.y = Math.round(d.y); }
 
   return svg('svg', { class: 'web', viewBox: `0 0 ${width} ${height}`, role: 'group', 'aria-label': label },
     ...pairs.map(([a, b]) => path(a, b, all, width, height)),
-    ...[...dots].map(([item, { x, y }]) => {
+    ...[...dots].map(([item, { x, y, wide, up, down }]) => {
       const rows = rowsOf(item), count = item.notes?.length, notes = `${count} ${count === 1 ? 'note' : 'notes'}`;
       const marks = item.notes && ['know it', 'rusty', 'forgot', ''].map(mark => [item.notes.filter(note => note.mark === mark).length, mark || 'not marked']).filter(([n]) => n).map(pair => pair.join(' ')).join(', ');
       return svg('a', { href: linkTo(item), transform: `translate(${x} ${y})`, 'aria-label': item.notes ? `${item.title}, ${notes}: ${marks}` : `${item.title}, ${item.mark || 'not marked'}`, ...(item === here ? { 'aria-current': 'page' } : {}) },
-        ...(!item.notes ? [svg('circle', { r: 22, class: 'press' }), sign(item.mark), words(rows, { y: 23 })]
+        svg('rect', { x: -wide / 2, y: -up, width: wide, height: up + down, class: 'press' }),
+        ...(!item.notes ? [sign(item.mark), words(rows, { y: 23 })]
           : [svg('circle', { r: item.r, class: 'topic' }), ...ring(item), ...(item.inside ? [words([...rows, notes], { y: 5 - 7.5 * rows.length, class: 'name' })] : [words([String(count)], { y: 5 }), words(rows, { y: item.r + 21 })])]));
     }));
 }

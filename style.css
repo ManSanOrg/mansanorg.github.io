@@ -102,7 +102,7 @@ main > .web { max-width: none; }
 aside { max-width: 340px; }
 aside h2 { font-size: 14px; color: var(--quiet); font-weight: 600; margin: 28px 0 10px; }
 @media (min-width: 1200px) {
-  main > .beside:has(aside) { display: grid; grid-template-columns: minmax(0, 780px) 280px; gap: 32px; max-width: none; align-items: start; }
+  main > .beside:has(aside:not([hidden])) { display: grid; grid-template-columns: minmax(0, 780px) 280px; gap: 32px; max-width: none; align-items: start; }
 }
 
 article h1, article h2, article h3 { font-size: 20px; line-height: 1.3; margin: 28px 0 6px; font-weight: 600; }
