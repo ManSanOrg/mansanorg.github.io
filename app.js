@@ -27,12 +27,11 @@ function splitHead(head) {
     mine = first || (mine && /^\s*- |^\s+\S/.test(line));
     if (!mine) { others.push(line); continue; }
     const value = line.replace(/^old-names:|^\s*- /, '').trim();
-    let found;
-    try { found = [JSON.parse(value)].flat(); } catch { /* typed by hand */ }
-    if (!found?.every(n => typeof n === 'string')) { // by hand: quotes around a name are not part of it, and 3.10 stays 3.10
-      found = (first ? value.replace(/^\[|\]$/g, '').split(',') : [value]).map(n => n.trim().replace(/^(["'])(.*)\1$/, '$2'));
-    }
-    names.push(...found);
+    const found = first ? value.replace(/^\[|\]$/g, '').match(/"(?:[^"\\]|\\.)*"(?=\s*(?:,|$))|'[^']*'(?=\s*(?:,|$))|[^,\s][^,]*/g) ?? [] : [value];
+    names.push(...found.map(name => { // quotes around a name are not part of it, and 3.10 stays 3.10
+      try { const text = JSON.parse(name); if (typeof text === 'string') return text; } catch { /* typed by hand */ }
+      return name.replace(/^(["'])(.*)\1$/, '$2');
+    }));
   }
   return { others, names: names.map(n => n.trim()).filter(Boolean) };
 }
@@ -186,19 +185,34 @@ function take(loaded) {
   loadError = '';
 }
 
-async function refresh() {
-  const before = saves, from = library;
-  try {
-    const loaded = await from.load();
-    if (from !== library || before !== saves) return; // signed out, or a save finished meanwhile: this answer is old
-    take(loaded);
-  } catch (e) {
-    if (from !== library) return;
-    if (e.status === 401 && !$('editor')) return signOut(e.message);
-    loadError = e.message;
+// One question at a time, so an older answer never replaces a newer one. It is asked again when something happened meanwhile.
+let asking = null;
+function refresh() {
+  if (asking?.from === library) asking.again = true;
+  else {
+    const mine = asking = { from: library };
+    mine.done = ask(mine).finally(() => { if (asking === mine) asking = null; });
   }
-  drawList();
-  if (!$('editor')) show();
+  return asking.done;
+}
+
+async function ask(mine) {
+  do {
+    mine.again = false;
+    const before = saves;
+    try {
+      const loaded = await mine.from.load();
+      if (mine.from !== library) return;
+      if (before !== saves) { mine.again = true; continue; } // a save finished meanwhile, so this answer is old
+      take(loaded);
+    } catch (e) {
+      if (mine.from !== library) return;
+      if (e.status === 401 && !$('editor')) return signOut(e.message);
+      loadError = e.message;
+    }
+    drawList();
+    if (!$('editor')) show();
+  } while (mine.again);
 }
 
 document.addEventListener('visibilitychange', () => { if (!document.hidden && !$('app').hidden) refresh(); });
@@ -372,36 +386,34 @@ function showNote(note) {
 
 // ---- What I know: the marks and the map ----
 
-function markButtons(note) {
-  const status = el('small', { role: 'status' }), home = library, { slug } = note;
-  const buttons = Object.keys(MARKS).filter(Boolean).map(mark => {
-    const button = el('button', { type: 'button', ariaPressed: String(note.mark === mark), onclick: async event => {
-      const job = `mark:${repo}:${slug}`, wanted = note.mark === mark ? '' : mark; // pressing it again takes the mark away
-      for (const b of buttons) b.disabled = true;
-      status.className = 'quiet'; status.textContent = 'Saving…'; saving.add(job);
-      try {
-        const saved = await saveMark(home, note, wanted);
-        saves++;
-        if (notes.get(slug) !== note) { if (library && !$('app').hidden) refresh(); return; } // signed out, or something newer came in meanwhile
-        const inPlace = document.activeElement === document.body || status.parentNode.contains(document.activeElement);
-        notes.set(slug, saved); drawList();
-        const [page, open] = route();
-        if (page === 'map' || (page === 'note' && open === slug && withMark(saved, '') !== withMark(note, ''))) return show(); // the text is newer too
-        if (page !== 'note' || !notes.has(open)) return;
-        $('main').querySelector('aside')?.replaceWith(...webOf(notes.get(open))); // only what shows marks, so the reader keeps their place
-        if (open !== slug) return;
-        const fresh = markButtons(saved);
-        $('main').querySelector('.marks').replaceWith(fresh);
-        if (event.detail === 0 && inPlace) fresh.querySelector(`[data-mark="${mark}"]`).closest('button').focus({ preventScroll: true }); // pressed with the keyboard
-      } catch (e) {
-        const words = `Mark not saved: ${e.message}`;
-        for (const b of buttons) b.disabled = false;
-        status.className = 'warn'; status.textContent = words;
-        if (!status.isConnected && home === library) alert(`${note.title}: ${words}`); // the reader went elsewhere meanwhile
-      } finally { saving.delete(job); }
-    } }, dot(mark), MARKS[mark]);
-    return button;
-  });
+function markButtons(note, problem = '') {
+  const home = library, { slug } = note, job = `mark:${repo}:${slug}`, busy = saving.has(job); // still on its way, also when this page was left and opened again
+  const status = el('small', { role: 'status', className: problem ? 'warn' : 'quiet', textContent: problem || (busy ? 'Saving…' : '') });
+  const buttons = Object.keys(MARKS).filter(Boolean).map(mark => el('button', { type: 'button', disabled: busy, ariaPressed: String(note.mark === mark), onclick: async event => {
+    for (const b of buttons) b.disabled = true;
+    status.className = 'quiet'; status.textContent = 'Saving…'; saving.add(job);
+    let saved, words = '';
+    try {
+      saved = await saveMark(home, note, note.mark === mark ? '' : mark); // pressing it again takes the mark away
+      saves++;
+    } catch (e) { words = `Mark not saved: ${e.message}`; }
+    saving.delete(job);
+
+    const inPlace = document.activeElement === document.body || status.parentNode.contains(document.activeElement);
+    const [page, open] = route(), here = home === library && page === 'note' && open === slug;
+    if (words && !here) alert(`${note.title}: ${words}`); // the reader went elsewhere meanwhile
+    if (!library || $('app').hidden) return;
+    const newest = notes.get(slug) === note; // if not: signed out and in again, or something newer came in meanwhile
+    if (saved && newest) { notes.set(slug, saved); drawList(); }
+    if (saved && (!newest || loadError)) refresh();
+    if (saved && newest && (page === 'map' || (here && withMark(saved, '') !== withMark(note, '')))) return show(); // the text is newer too
+    if (page !== 'note' || !notes.has(open)) return;
+    $('main').querySelector('aside')?.replaceWith(...webOf(notes.get(open))); // only what shows marks, so the reader keeps their place
+    if (open !== slug) return;
+    const fresh = markButtons(notes.get(slug), here ? words : '');
+    $('main').querySelector('.marks')?.replaceWith(fresh);
+    if (event.detail === 0 && inPlace) fresh.querySelector(`[data-mark="${mark}"]`).closest('button').focus({ preventScroll: true }); // pressed with the keyboard
+  } }, dot(mark), MARKS[mark]));
   return el('div', { className: 'marks', role: 'group', ariaLabel: 'How well do you know this?' }, ...buttons, status);
 }
 
@@ -437,22 +449,21 @@ function showMap() {
   const all = [...notes.values()].sort((a, b) => a.subject.localeCompare(b.subject) || a.topic.localeCompare(b.topic) || a.title.localeCompare(b.title));
   const row = (name, some, tag = 'td') => el('tr', {}, el('th', { scope: 'row', textContent: name }), ...Object.keys(MARKS).map(mark => el(tag, { textContent: some.filter(n => n.mark === mark).length })));
   const several = new Set(all.map(n => n.subject)).size > 1, topics = Map.groupBy(all, n => [...(several ? [n.subject || 'No subject'] : []), n.topic || 'No topic'].join(': '));
-  $('main').replaceChildren(backLink(), el('h1', { textContent: 'What I know' }),
-    ...(loadError || !all.length ? [el('p', { className: loadError ? 'warn' : 'quiet', textContent: loadError ? `${loadError}${all.length ? ' This may not be the newest.' : ''}` : 'No notes yet.' })] : []));
-  if (!all.length) return;
-  $('main').append(el('table', { className: 'totals' },
+  const narrow = !matchMedia('(min-width: 761px)').matches, width = Math.max(420, $('main').clientWidth - 80); // the same width as in style.css
+  const parts = [backLink(), el('h1', { textContent: 'What I know' }),
+    ...(loadError || !all.length ? [el('p', { className: loadError ? 'warn' : 'quiet', textContent: loadError ? `${loadError}${all.length ? ' This may not be the newest.' : ''}` : 'No notes yet.' })] : [])];
+  if (all.length) {
+    parts.push(el('table', { className: 'totals' },
       el('thead', {}, el('tr', {}, el('th', { scope: 'col', textContent: 'Topic' }), ...Object.entries(MARKS).map(([mark, name]) => el('th', { scope: 'col' }, dot(mark), name)))),
       el('tbody', {}, ...[...topics].map(([name, some]) => row(name, some))),
       el('tfoot', {}, row('All notes', all))));
-  if (!matchMedia('(min-width: 761px)').matches) { // the same width as in style.css
-    $('main').append(...['forgot', 'rusty', '', 'know it'].flatMap(mark => {
+    if (narrow) parts.push(...['forgot', 'rusty', '', 'know it'].flatMap(mark => {
       const some = all.filter(n => n.mark === mark);
       return some.length ? [el('h2', {}, dot(mark), `${MARKS[mark]} (${some.length})`), el('ul', { className: 'choices' }, ...some.map(n => el('li', {}, el('a', { href: noteLink(n), textContent: n.title }))))] : [];
     }));
-  } else {
-    const width = Math.max(420, $('main').clientWidth - 80);
-    $('main').append(drawWeb(all, linked(), { width, height: Math.round(Math.max(460, 130 * Math.sqrt(all.length))), label: 'All notes and their links', linkTo: noteLink }));
+    else parts.push(drawWeb(all, linked(), { width, height: Math.round(Math.max(460, 130 * Math.sqrt(all.length))), label: 'All notes and their links', linkTo: noteLink }));
   }
+  $('main').replaceChildren(...parts); // all at once, so the reader keeps their place
 }
 
 // ---- Adding files ----
@@ -621,15 +632,20 @@ function showEditor(slug, note, key, left, release) {
     });
   }
 
-  // Whether the other device changed nothing but the mark since the version this edit started from.
+  // Whether the other device changed nothing but the mark since the version this edit started from, or since one this edit sent whose answer got lost.
   async function onlyMarked(theirs) {
-    try { return withMark(parse({ slug, text: await home.version(draft.sha) }), '') === withMark(parse({ slug, ...theirs }), ''); } catch { return false; } // not sure, so ask
+    const plain = version => withMark(parse({ slug, ...version }), '');
+    for (const sha of [draft.sha, ...draft.tried]) {
+      try { if (plain({ text: await home.version(sha) }) === plain(theirs)) return true; } catch { /* it never arrived, or GitHub can't be reached: not sure, so ask */ }
+    }
+    return false;
   }
 
   // This edit now replaces their version. It did not show these lines, so the newest mark stays, and every name either version had.
+  // What this edit sent before that is no longer its own: if one of those comes back, the other device brought it back.
   function goOnFrom(theirs) {
     const { head, old, title } = parse({ slug, ...theirs });
-    Object.assign(draft, { head, old: [...draft.old, draft.was ?? '', ...old], was: title, sha: theirs.sha });
+    Object.assign(draft, { head, old: [...draft.old, draft.was ?? '', ...old], was: title, sha: theirs.sha, tried: [] });
   }
 
   function remove() {

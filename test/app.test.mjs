@@ -926,7 +926,7 @@ describe('app', { concurrency: 8 }, () => {
       a: ['old-names: ["One, two","Three"]', ['One, two', 'Three']], b: ["old-names: [One, 'Three']"], c: ['old-names:\n  - "One"\n  - Three'], d: ['old-names: One\nold-names: Three'], e: ['old-names:\n- One\n- Three'],
       f: ['old-names: ["\\"Fit\\" and \\"predict\\""]', ['"Fit" and "predict"']], g: ['old-names: "One, two"', ['One, two']],
       h: ['tags:\n  - exam\n  - week 1\nold-names:\n  - One\n  - Three', undefined, 'tags:\n  - exam\n  - week 1\n'],
-      i: ['old-names: 3.10', ['3.10']], j: ['old-names: [3.10, One]', ['3.10', 'One']],
+      i: ['old-names: 3.10', ['3.10']], j: ['old-names: [3.10, One]', ['3.10', 'One']], k: [`old-names: ["One, two", 3.10, 'Four, five', '90s hits, Bob's]`, ['One, two', '3.10', 'Four, five', "'90s hits", "Bob's"]],
     };
     for (const [slug, [line]] of Object.entries(forms)) files[`notes/${slug}.md`] = note(`Form ${slug}`, 'Basics', 'Text', `${line}\nmark: rusty\n`);
     const page = await device();
@@ -953,6 +953,7 @@ describe('app', { concurrency: 8 }, () => {
     answers[0]();
     await page.locator('article [role=status]').first().waitFor({ state: 'detached' });
     assert.equal(new URL(page.url()).hash, '#note/links');
+    while (!answers[1]) await page.waitForTimeout(20); // one question at a time
     answers[1]();
     await page.waitForFunction(() => document.getElementById('edit-title')?.value === 'Ridge');
     await page.unroute('**/graphql');
@@ -1067,6 +1068,11 @@ describe('app', { concurrency: 8 }, () => {
     await pc.locator('.marks button', { hasText: 'Forgot' }).focus(); await pc.keyboard.press('Enter'); await has(pc, 'forgot'); // with the keyboard, the reader stays on the button
     assert.equal(await pc.evaluate(() => document.activeElement.textContent), 'Forgot');
 
+    await press(pc, 'Rusty', async () => { await pc.locator('.marks button', { hasText: 'Rusty' }).focus(); await pc.evaluate(() => { location.hash = '#note/overfitting'; }); await pc.locator('main h1', { hasText: 'Overfitting' }).waitFor(); });
+    assert.equal(await pc.locator('aside a[aria-current]').getAttribute('aria-label'), 'Overfitting, rusty'); // the small web is still about the note it shows
+    await open(pc, 'Long'); const confirm = await holdSaves(pc); await pc.locator('.marks button', { hasText: 'Forgot' }).focus(); await pc.keyboard.press('Enter');
+    await pc.locator('#search').focus(); confirm(); await has(pc, 'forgot'); await pc.unroute('**/repos/**'); assert.equal(await pc.evaluate(() => document.activeElement.id), 'search'); // pressed with the keyboard, but the reader went on
+
     const top = () => phone.locator('article p').nth(60).evaluate(p => Math.round(p.getBoundingClientRect().top));
     let before; await phone.evaluate(() => { window.picture = document.querySelector('article img'); });
     await press(phone, 'Know it', async () => { await phone.evaluate(() => scrollTo(0, 1500)); before = await top(); });
@@ -1134,11 +1140,89 @@ describe('app', { concurrency: 8 }, () => {
     assert.match(text('overfitting'), /mark: rusty\n---\n\nWritten on the phone\n$/);
     await phone.unroute('**/git/blobs/**');
     const before = text('overfitting');
-    for (const [from, to] of [['on the phone', 'on the PC'], ['topic: Basics', 'topic: Trees'], ['mark: rusty', 'mark: rusty\ntags: exam']]) {
+    for (const [from, to] of [['on the phone', 'on the PC'], ['topic: Basics', 'topic: Trees'], ['subject: Machine learning', 'subject: Maths'], ['mark: rusty', 'mark: rusty\ntags: exam']]) {
       const theirs = before.replace(from, to); github.libraries['me/notes'].files['notes/overfitting.md'] = Buffer.from(theirs);
       await save(phone); await phone.locator('.clash pre', { hasText: to.split('\n').at(-1) }).waitFor();
       assert.equal(text('overfitting'), theirs);
     }
+  });
+
+  test('after a lost answer: a changed mark is not a clash, and the newest mark is never replaced', async t => {
+    const { github, device, text } = await start(t);
+    const files = github.libraries['me/notes'].files, phone = await device(PHONE);
+    const other = change => { files['notes/overfitting.md'] = Buffer.from(change(text('overfitting'))); };
+    const lose = async body => { // GitHub has it, but the phone does not know
+      await phone.fill('#edit-body', body);
+      await phone.route('**/repos/**', async route => { await route.fetch(); await route.abort(); }, { times: 1 });
+      await save(phone); await says(phone, "Can't reach GitHub"); assert.match(text('overfitting'), new RegExp(`mark: rusty\\n---\\n\\n${body}\\n$`));
+    };
+    await signIn(phone, github.url); await open(phone, 'Overfitting'); await phone.click('main a.button');
+    await lose('Phone 1'); other(old => old.replace('mark: rusty', 'mark: know it')); await phone.fill('#edit-body', 'Phone 2');
+    await save(phone); await phone.locator('article', { hasText: 'Phone 2' }).waitFor();
+    assert.match(text('overfitting'), /mark: know it\n---\n\nPhone 2\n$/);
+
+    other(old => old.replace('mark: know it', 'mark: rusty')); await comeBack(phone); await phone.locator('.marks [aria-pressed=true]', { hasText: 'Rusty' }).waitFor(); await phone.click('main a.button');
+    await lose('Phone 3'); const sent = text('overfitting');
+    other(() => sent.replace('mark: rusty', 'mark: know it').replace('Phone 3', 'Written on the PC'));
+    await save(phone); await phone.locator('.clash pre', { hasText: 'Written on the PC' }).waitFor();
+    other(() => sent); // the PC goes back to exactly what the phone sent, so this is the PC's version now
+    await phone.click('button:text-is("Save mine")'); await phone.locator('.clash pre', { hasText: 'Phone 3' }).waitFor();
+    assert.equal(text('overfitting'), sent);
+    await phone.click('button:text-is("Save mine")'); await phone.locator('article', { hasText: 'Phone 3' }).waitFor(); assert.equal(text('overfitting'), sent);
+  });
+
+  test('the last mark you press wins, also when you leave the note and come back while it is saved', async t => {
+    const { github, device, text } = await start(t);
+    const page = await device(PHONE); await signIn(page, github.url); await open(page, 'Overfitting');
+    const pressed = name => page.locator('.marks [aria-pressed=true]:enabled', { hasText: name }).waitFor(), go = hash => page.evaluate(h => { location.hash = h; }, hash);
+    let confirm = await holdSaves(page);
+    await page.click('.marks button:text("Forgot")'); await comeBack(page); await go('#note/recall'); await page.locator('main h1', { hasText: 'Recall' }).waitFor();
+    assert.equal(await page.locator('.marks :disabled').count(), 0); // another note can be marked meanwhile
+    await go('#note/overfitting'); await page.locator('.marks small', { hasText: 'Saving…' }).waitFor({ state: 'attached' });
+    assert.equal(await page.locator('.marks :disabled').count(), 3);
+    confirm(); await pressed('Forgot'); await page.click('.marks button:text("Know it")'); await pressed('Know it');
+    assert.match(text('overfitting'), /^mark: know it$/m); await page.unroute('**/repos/**');
+
+    confirm = await holdSaves(page); // its answer comes while another note is open: that one keeps its own buttons
+    await page.click('.marks button:text("Rusty")'); await go('#note/recall'); await page.locator('main h1', { hasText: 'Recall' }).waitFor();
+    confirm(); await page.locator('#list a:has-text("Overfitting") [data-mark="rusty"]').waitFor({ state: 'attached' });
+    assert.equal(await page.locator('.marks [aria-pressed=true]').count(), 0); await page.unroute('**/repos/**');
+    await page.click('.marks button:text("Forgot")'); await pressed('Forgot');
+    assert.match(text('recall'), /^mark: forgot$/m); assert.match(text('overfitting'), /^mark: rusty$/m);
+
+    let fail; const held = new Promise(done => { fail = done; });
+    await page.route('**/repos/**', async route => { await held; await route.abort(); });
+    await go('#note/overfitting'); await page.click('.marks button:text("Know it")'); await go('#note/recall'); await page.locator('main h1', { hasText: 'Recall' }).waitFor(); await go('#note/overfitting');
+    await page.locator('.marks :disabled').first().waitFor(); fail();
+    await page.locator('.marks .warn', { hasText: "Mark not saved: Can't reach GitHub" }).waitFor(); await pressed('Rusty');
+    await page.unroute('**/repos/**');
+
+    let abort; const signedOut = new Promise(done => { abort = done; });
+    await page.route('**/repos/**', async route => { await signedOut; await route.abort(); });
+    await page.click('.marks button:text("Know it")'); await page.evaluate(() => document.getElementById('signout').click()); await page.locator('#signin').waitFor();
+    const told = page.waitForEvent('dialog'); abort(); const box = await told; // signing out must not hide that it failed
+    assert.match(box.message(), /^Overfitting: Mark not saved/); await box.accept();
+  });
+
+  test('the newest list wins, and nothing that changed meanwhile is missed', async t => {
+    const { github, device, text } = await start(t);
+    const files = github.libraries['me/notes'].files, page = await device(), shows = mark => page.locator(`#list a:has-text("Overfitting") [data-mark="${mark}"]`).waitFor();
+    const other = (slug, mark) => { files[`notes/${slug}.md`] = Buffer.from(text(slug).replace(/^(mark: .*|---\n\n)/m, line => (line.startsWith('mark') ? `mark: ${mark}` : `mark: ${mark}\n${line}`))); };
+    await signIn(page, github.url); await open(page, 'Recall');
+    let answer; const held = new Promise(done => { answer = done; });
+    await page.route('**/graphql', async route => { const old = await route.fetch(); await held; await route.fulfill({ response: old }); }, { times: 1 });
+    await comeBack(page); await page.waitForTimeout(200); other('overfitting', 'know it'); await comeBack(page); await page.waitForTimeout(200); answer();
+    await shows('know it'); await page.waitForTimeout(200); await shows('know it');
+
+    let later; const kept = new Promise(done => { later = done; }); // asked before the mark was saved, and the other device changed something after that
+    await page.route('**/graphql', async route => { const old = await route.fetch(); await kept; await route.fulfill({ response: old }); }, { times: 1 });
+    await comeBack(page); await page.waitForTimeout(200); await page.click('.marks button:text("Forgot")'); await page.locator('.marks [aria-pressed=true]', { hasText: 'Forgot' }).waitFor();
+    other('overfitting', 'forgot'); later(); await shows('forgot');
+    assert.equal(await page.locator('.marks [aria-pressed=true]').textContent(), 'Forgot');
+
+    await page.route('**/graphql', route => route.abort()); await comeBack(page); await page.locator('#list-message', { hasText: "Can't reach GitHub" }).waitFor();
+    await page.unroute('**/graphql'); await page.click('.marks button:text("Rusty")'); // a mark that arrives shows that GitHub can be reached again
+    await page.locator('#list-message', { hasText: "Can't reach GitHub" }).waitFor({ state: 'detached' });
   });
 
   test('the map counts every note once and draws exactly the links', async t => {
@@ -1172,6 +1256,12 @@ describe('app', { concurrency: 8 }, () => {
     await phone.click('.choices a:text-is("Beta")'); await phone.locator('main h1', { hasText: 'Beta' }).waitFor();
     assert.ok(!(await phone.isVisible('aside')));
 
+    await pc.evaluate(() => scrollTo(0, 150)); const place = await pc.evaluate(() => scrollY); assert.ok(place > 50);
+    await comeBack(pc); await pc.waitForTimeout(400); assert.equal(await pc.evaluate(() => scrollY), place); // coming back does not move the page
+    await pc.locator('.web a[href="#note/c"]').click(); await pc.locator('.marks').waitFor(); const confirm = await holdSaves(pc); // the map shows a mark that is saved while it is open
+    await pc.click('.marks button:text("Rusty")'); await pc.click('#map-link'); await pc.locator('.totals').waitFor(); await pc.evaluate(() => scrollTo(0, 150)); confirm();
+    await pc.locator('.totals tfoot td', { hasText: '2' }).waitFor(); assert.deepEqual(await totals(pc), ['Basics 1 1 0 0', 'Trees 0 1 0 3', 'All notes 1 2 0 3']); assert.equal(await pc.evaluate(() => scrollY), place);
+
     for (const width of [820, 700, 1280]) { // the map is drawn again for the new size, and as a list when it gets narrow
       await pc.setViewportSize({ width, height: 680 });
       await pc.waitForFunction(wide => { const web = document.querySelector('main > .web'); return wide ? web && Math.abs(web.getBoundingClientRect().width / web.viewBox.baseVal.width - 1) < 0.05 : !web && document.querySelector('.choices'); }, width > 760);
@@ -1179,6 +1269,9 @@ describe('app', { concurrency: 8 }, () => {
     await phone.evaluate(() => { location.hash = '#map'; }); await phone.locator('.totals').waitFor();
     await phone.route('**/graphql', route => route.abort()); await phone.reload(); // no marks to show is not the same as no marks
     await phone.locator('main .warn', { hasText: "Can't reach GitHub" }).waitFor(); assert.equal(await phone.locator('.totals').count(), 0);
+    await phone.evaluate(() => { location.hash = '#note/a'; }); await phone.locator('main .quiet', { hasText: "Can't reach GitHub" }).waitFor(); // not "This note is not here."
+    await phone.unroute('**/graphql'); github.libraries['me/notes'].files = {}; await phone.evaluate(() => { location.hash = '#map'; }); await comeBack(phone);
+    await phone.locator('main .quiet', { hasText: 'No notes yet.' }).waitFor(); assert.equal(await phone.locator('.totals').count(), 0);
   });
 
   test('the new app still works with the page from before an update', async t => {
