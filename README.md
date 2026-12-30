@@ -6,6 +6,7 @@ It has no server: `store.js` is the only file that talks to GitHub, `app.js` is 
 - A library is a repository with `notes/*.md`, and the pictures and other files they use in `files/`.
 - Sign in with the repository name and a fine-grained access key for it ("Contents: read and write").
 - Try it without GitHub: `npm run pretend -- path/to/library`
+- After every change: `npm run stamp`, so a browser never mixes old and new files
 - Test it (needs Microsoft Edge): `npm install`, then `npm test`
 - Check the Python examples in a library: `python test/check_notes.py path/to/library/notes`
 
