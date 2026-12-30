@@ -27,9 +27,12 @@ function splitHead(head) {
     mine = first || (mine && /^\s*- |^\s+\S/.test(line));
     if (!mine) { others.push(line); continue; }
     const value = line.replace(/^old-names:|^\s*- /, '').trim();
-    try { names.push(...[JSON.parse(value)].flat().map(String)); } catch { // typed by hand, so quotes around a name are not part of it
-      names.push(...(first ? value.replace(/^\[|\]$/g, '').split(',') : [value]).map(n => n.trim().replace(/^(["'])(.*)\1$/, '$2')));
+    let found;
+    try { found = [JSON.parse(value)].flat(); } catch { /* typed by hand */ }
+    if (!found?.every(n => typeof n === 'string')) { // by hand: quotes around a name are not part of it, and 3.10 stays 3.10
+      found = (first ? value.replace(/^\[|\]$/g, '').split(',') : [value]).map(n => n.trim().replace(/^(["'])(.*)\1$/, '$2'));
     }
+    names.push(...found);
   }
   return { others, names: names.map(n => n.trim()).filter(Boolean) };
 }
@@ -58,7 +61,7 @@ function build(note) {
 
 // The same note with another mark. Everything else in its file stays.
 function withMark(note, mark) {
-  const head = [...note.head], at = head.findIndex(line => line.startsWith('mark:'));
+  const isMark = line => line.startsWith('mark:'), at = note.head.findIndex(isMark), head = note.head.filter((line, i) => !isMark(line) || i === at);
   head.splice(at < 0 ? head.length : at, at < 0 ? 0 : 1, ...(mark ? [`mark: ${mark}`] : []));
   return build({ ...note, head });
 }
@@ -224,7 +227,7 @@ function drawList() {
     list.push(link);
   }
   $('list').replaceChildren(...list);
-  if (route()[0] === 'map') $('map-link').setAttribute('aria-current', 'page'); else $('map-link').removeAttribute('aria-current');
+  $('map-link')?.setAttribute('aria-current', route()[0] === 'map' ? 'page' : 'false'); // for some minutes after an update a browser may still have the old page
 
   const message = loadError || (isPublic && 'Anyone can read this library. Make the repository private on GitHub.')
     || (!found.length && (words.length ? 'No note matches.' : 'No notes yet. Add your first one.')) || '';
@@ -257,7 +260,7 @@ function show() {
   else if (named) showWhich(slug);
   else if (page === 'map') showMap();
   else if (note) showNote(note);
-  else $('main').replaceChildren(backLink(), el('p', { className: 'quiet', textContent: page ? 'This note is not here.' : 'Choose a note from the list.' }));
+  else $('main').replaceChildren(backLink(), el('p', { className: 'quiet', textContent: page ? loadError || 'This note is not here.' : 'Choose a note from the list.' }));
 }
 
 window.addEventListener('hashchange', () => {
@@ -372,18 +375,24 @@ function showNote(note) {
 function markButtons(note) {
   const status = el('small', { role: 'status' }), home = library, { slug } = note;
   const buttons = Object.keys(MARKS).filter(Boolean).map(mark => {
-    const button = el('button', { type: 'button', ariaPressed: String(note.mark === mark), onclick: async () => {
+    const button = el('button', { type: 'button', ariaPressed: String(note.mark === mark), onclick: async event => {
       const job = `mark:${repo}:${slug}`, wanted = note.mark === mark ? '' : mark; // pressing it again takes the mark away
       for (const b of buttons) b.disabled = true;
       status.className = 'quiet'; status.textContent = 'Saving…'; saving.add(job);
       try {
         const saved = await saveMark(home, note, wanted);
-        if (home !== library) return;
         saves++;
+        if (notes.get(slug) !== note) { if (library && !$('app').hidden) refresh(); return; } // signed out, or something newer came in meanwhile
+        const inPlace = document.activeElement === document.body || status.parentNode.contains(document.activeElement);
         notes.set(slug, saved); drawList();
-        if ($('editor') || !['note', 'map'].includes(route()[0])) return;
-        show();
-        if (route()[1] === slug) $('main').querySelector(`.marks [data-mark="${mark}"]`)?.closest('button').focus();
+        const [page, open] = route();
+        if (page === 'map' || (page === 'note' && open === slug && withMark(saved, '') !== withMark(note, ''))) return show(); // the text is newer too
+        if (page !== 'note' || !notes.has(open)) return;
+        $('main').querySelector('aside')?.replaceWith(...webOf(notes.get(open))); // only what shows marks, so the reader keeps their place
+        if (open !== slug) return;
+        const fresh = markButtons(saved);
+        $('main').querySelector('.marks').replaceWith(fresh);
+        if (event.detail === 0 && inPlace) fresh.querySelector(`[data-mark="${mark}"]`).closest('button').focus({ preventScroll: true }); // pressed with the keyboard
       } catch (e) {
         const words = `Mark not saved: ${e.message}`;
         for (const b of buttons) b.disabled = false;
@@ -398,12 +407,14 @@ function markButtons(note) {
 
 // The mark always goes onto the newest version, so a change from the other device is never lost.
 async function saveMark(library, note, mark) {
+  const shown = note.mark;
   for (;;) {
     const text = withMark(note, mark);
     try { return parse({ slug: note.slug, text, sha: await library.save(note.slug, text, note.sha) }); } catch (e) {
       if (!e.clash) throw e;
       if (!e.theirs) throw new Error('this note was deleted on another device.');
       note = parse({ slug: note.slug, ...e.theirs });
+      if (!mark && note.mark !== shown) return note; // the reader took away the old mark, not this new one
     }
   }
 }
@@ -415,24 +426,30 @@ function webOf(note) { // this note and the ones linked with it, shown beside it
     drawWeb(near, lines, { width: 280, height: 160 + 44 * lines.length, label: 'Linked notes', here: note, linkTo: noteLink }))];
 }
 
-const wide = matchMedia('(min-width: 761px)'); // the same width as in style.css
-wide.addEventListener('change', () => { if (route()[0] === 'map' && !$('app').hidden) show(); });
+let drawnFor = innerWidth, redraw;
+window.addEventListener('resize', () => {
+  if (innerWidth === drawnFor) return; // a phone also says this when its address bar hides
+  drawnFor = innerWidth; clearTimeout(redraw);
+  redraw = setTimeout(() => { if (route()[0] === 'map' && !$('app').hidden) show(); }, 150);
+});
 
 function showMap() {
   const all = [...notes.values()].sort((a, b) => a.subject.localeCompare(b.subject) || a.topic.localeCompare(b.topic) || a.title.localeCompare(b.title));
   const row = (name, some, tag = 'td') => el('tr', {}, el('th', { scope: 'row', textContent: name }), ...Object.keys(MARKS).map(mark => el(tag, { textContent: some.filter(n => n.mark === mark).length })));
   const several = new Set(all.map(n => n.subject)).size > 1, topics = Map.groupBy(all, n => [...(several ? [n.subject || 'No subject'] : []), n.topic || 'No topic'].join(': '));
   $('main').replaceChildren(backLink(), el('h1', { textContent: 'What I know' }),
-    el('table', { className: 'totals' },
+    ...(loadError || !all.length ? [el('p', { className: loadError ? 'warn' : 'quiet', textContent: loadError ? `${loadError}${all.length ? ' This may not be the newest.' : ''}` : 'No notes yet.' })] : []));
+  if (!all.length) return;
+  $('main').append(el('table', { className: 'totals' },
       el('thead', {}, el('tr', {}, el('th', { scope: 'col', textContent: 'Topic' }), ...Object.entries(MARKS).map(([mark, name]) => el('th', { scope: 'col' }, dot(mark), name)))),
       el('tbody', {}, ...[...topics].map(([name, some]) => row(name, some))),
       el('tfoot', {}, row('All notes', all))));
-  if (!wide.matches) {
+  if (!matchMedia('(min-width: 761px)').matches) { // the same width as in style.css
     $('main').append(...['forgot', 'rusty', '', 'know it'].flatMap(mark => {
       const some = all.filter(n => n.mark === mark);
       return some.length ? [el('h2', {}, dot(mark), `${MARKS[mark]} (${some.length})`), el('ul', { className: 'choices' }, ...some.map(n => el('li', {}, el('a', { href: noteLink(n), textContent: n.title }))))] : [];
     }));
-  } else if (all.length) {
+  } else {
     const width = Math.max(420, $('main').clientWidth - 80);
     $('main').append(drawWeb(all, linked(), { width, height: Math.round(Math.max(460, 130 * Math.sqrt(all.length))), label: 'All notes and their links', linkTo: noteLink }));
   }

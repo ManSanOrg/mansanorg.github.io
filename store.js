@@ -115,7 +115,7 @@ export function openLibrary(repo, key) {
           if ((await load()).notes.some(note => note.slug === slug)) throw e;
           return;
         }
-        if (theirs.sha !== sha) throw Object.assign(new Error('This note changed on another device, so it was not deleted. Save or cancel your edit, look at the newest version, then try again.'), { changed: true });
+        if (theirs.sha !== sha) throw Object.assign(new Error('This note was changed after this edit began, so it was not deleted. Save or cancel your edit, look at the newest version, then try again.'), { changed: true });
         if (attempt === 3) throw e;
       }
     }

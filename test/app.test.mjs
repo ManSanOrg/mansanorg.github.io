@@ -926,6 +926,7 @@ describe('app', { concurrency: 8 }, () => {
       a: ['old-names: ["One, two","Three"]', ['One, two', 'Three']], b: ["old-names: [One, 'Three']"], c: ['old-names:\n  - "One"\n  - Three'], d: ['old-names: One\nold-names: Three'], e: ['old-names:\n- One\n- Three'],
       f: ['old-names: ["\\"Fit\\" and \\"predict\\""]', ['"Fit" and "predict"']], g: ['old-names: "One, two"', ['One, two']],
       h: ['tags:\n  - exam\n  - week 1\nold-names:\n  - One\n  - Three', undefined, 'tags:\n  - exam\n  - week 1\n'],
+      i: ['old-names: 3.10', ['3.10']], j: ['old-names: [3.10, One]', ['3.10', 'One']],
     };
     for (const [slug, [line]] of Object.entries(forms)) files[`notes/${slug}.md`] = note(`Form ${slug}`, 'Basics', 'Text', `${line}\nmark: rusty\n`);
     const page = await device();
@@ -1017,7 +1018,6 @@ describe('app', { concurrency: 8 }, () => {
     await open(phone, 'Overfitting'); assert.deepEqual(await pressed(phone), ['Rusty']);
     await phone.click('.marks button:text("Know it")'); await phone.locator('.marks [aria-pressed=true]', { hasText: 'Know it' }).waitFor();
     assert.equal(text('overfitting'), before.replace('mark: rusty', 'mark: know it'));
-    assert.equal(await phone.evaluate(() => document.activeElement.textContent), 'Know it');
     await comeBack(pc); await pc.locator('#list a', { hasText: 'Overfitting' }).filter({ hasText: 'know it' }).waitFor();
     await open(pc, 'Overfitting'); await pc.click('.marks button:text("Know it")'); // pressing it again takes the mark away
     await pc.waitForFunction(() => !document.querySelector('.marks [aria-pressed=true], .marks :disabled'));
@@ -1050,6 +1050,72 @@ describe('app', { concurrency: 8 }, () => {
     assert.equal(text('overfitting'), undefined);
   });
 
+  test('a finished mark leaves the reader alone, wherever they went meanwhile', async t => {
+    const { github, device, text } = await start(t);
+    const files = github.libraries['me/notes'].files;
+    files['notes/long.md'] = note('Long', 'Basics', `[[Overfitting]]\n\n![dot](../files/dot.gif)\n\n${'Text.\n\n'.repeat(200)}`, 'mark: rusty\n');
+    const pc = await device({ viewport: { width: 1280, height: 680 } }), phone = await device(PHONE);
+    await signIn(pc, github.url); await signIn(phone, github.url); await open(pc, 'Long'); await open(phone, 'Long');
+    const has = (page, mark) => page.locator(`#list a:has-text("Long") [data-mark="${mark.toLowerCase()}"]`).waitFor({ state: 'attached' });
+    const press = async (page, mark, then) => { const confirm = await holdSaves(page); await page.click(`.marks button:text("${mark}")`); await then(); confirm(); await has(page, mark); await page.unroute('**/repos/**'); };
+
+    await press(pc, 'Know it', async () => { await pc.click('#search'); await pc.keyboard.type('long'); });
+    await pc.keyboard.type(' text'); // the space must not press the mark again
+    assert.equal(await pc.inputValue('#search'), 'long text'); assert.match(text('long'), /^mark: know it$/m);
+    assert.equal(await pc.locator('aside a', { hasText: 'Long' }).getAttribute('aria-label'), 'Long, know it');
+    await pc.fill('#search', '');
+    await pc.locator('.marks button', { hasText: 'Forgot' }).focus(); await pc.keyboard.press('Enter'); await has(pc, 'forgot'); // with the keyboard, the reader stays on the button
+    assert.equal(await pc.evaluate(() => document.activeElement.textContent), 'Forgot');
+
+    const top = () => phone.locator('article p').nth(60).evaluate(p => Math.round(p.getBoundingClientRect().top));
+    let before; await phone.evaluate(() => { window.picture = document.querySelector('article img'); });
+    await press(phone, 'Know it', async () => { await phone.evaluate(() => scrollTo(0, 1500)); before = await top(); });
+    assert.equal(await top(), before); assert.ok(await phone.evaluate(() => window.picture.isConnected)); // not even its pictures load again
+
+    await press(phone, 'Rusty', async () => {
+      assert.ok(await phone.evaluate(() => !dispatchEvent(new Event('beforeunload', { cancelable: true })))); // closing the page now asks first
+      await phone.click('main a.button'); await phone.fill('#edit-body', 'Typing while the mark is saved');
+    });
+    assert.equal(await phone.inputValue('#edit-body'), 'Typing while the mark is saved'); assert.equal(await phone.evaluate(() => document.activeElement.id), 'edit-body');
+    await save(phone); await phone.locator('article', { hasText: 'Typing while the mark is saved' }).waitFor();
+    assert.match(text('long'), /mark: rusty\n---\n\nTyping while the mark is saved\n$/);
+  });
+
+  test('a mark never takes away a newer one, comes back by itself, or lands in another library', async t => {
+    const { github, device, text } = await start(t);
+    const files = github.libraries['me/notes'].files, page = await device();
+    files['notes/overfitting.md'] = note('Overfitting', 'Basics', 'Text', 'tags:\n  - exam\nmark: rusty\nmark: rusty\nlevel: 2\nold-names: ["Overfit"]\n');
+    files['notes/huge.md'] = note('Huge', 'Basics', 'x'.repeat(600_000), 'mark: rusty\n');
+    await signIn(page, github.url);
+    const mark = async (name, pressed) => { await page.click(`.marks button:text("${name}")`); await page.locator('.marks [aria-pressed=true]', { hasText: pressed ?? name }).waitFor({ state: pressed === '' ? 'detached' : 'visible' }); };
+    await open(page, 'Huge'); assert.equal(await page.locator('.marks').count(), 0); // only its beginning is here, so a mark would cut it off
+    await open(page, 'Overfitting');
+    files['notes/overfitting.md'] = Buffer.from(text('overfitting').replaceAll('mark: rusty', 'mark: forgot'));
+    await mark('Rusty', 'Forgot'); // meant to take "rusty" away, but the other device had set "forgot"
+    assert.match(text('overfitting'), /^mark: forgot$/m);
+    await mark('Forgot', '');
+    assert.equal(text('overfitting'), '---\ntitle: Overfitting\nsubject: Machine learning\ntopic: Basics\ntags:\n  - exam\nlevel: 2\nold-names: ["Overfit"]\n---\n\nText\n');
+
+    let answer; const held = new Promise(done => { answer = done; });
+    await page.route('**/graphql', async route => { const old = await route.fetch(); await held; await route.fulfill({ response: old }); }, { times: 1 });
+    await comeBack(page); await page.waitForTimeout(200); await mark('Know it'); answer(); // the list was asked for before this mark
+    await page.waitForTimeout(300);
+    assert.equal(await page.locator('.marks [aria-pressed=true]').textContent(), 'Know it');
+
+    let late; const later = new Promise(done => { late = done; }); // this mark arrives, but its answer comes after a newer edit was saved
+    await page.route('**/repos/**', async route => { const answer = await route.fetch(); await later; await route.fulfill({ response: answer }); }, { times: 1 });
+    await page.click('.marks button:text("Forgot")'); await page.click('main a.button'); await page.fill('#edit-body', 'Newer text'); await save(page);
+    await page.locator('article', { hasText: 'Newer text' }).waitFor(); late(); await page.waitForTimeout(400);
+    await page.click('main a.button'); assert.equal(await page.inputValue('#edit-body'), 'Newer text'); await page.click('text=Cancel');
+    await page.locator('.marks').waitFor(); assert.match(text('overfitting'), /^mark: forgot$/m);
+
+    const confirm = await holdSaves(page);
+    await page.click('.marks button:text("Rusty")'); await page.click('#signout'); await signIn(page, '', 'friend/library'); await page.locator('#list a', { hasText: 'Their note' }).waitFor();
+    confirm(); await page.waitForTimeout(400);
+    assert.deepEqual(await page.locator('#list a span').allTextContents(), ['Their note']);
+    assert.match(text('overfitting'), /^mark: rusty$/m); assert.equal(text('overfitting', 'friend/library'), undefined);
+  });
+
   test('a changed mark alone is not a clash, but changed text still is', async t => {
     const { github, device, text } = await start(t);
     const [pc, phone] = [await device(), await device(PHONE)];
@@ -1067,9 +1133,12 @@ describe('app', { concurrency: 8 }, () => {
     await save(phone); await phone.locator('.clash h2', { hasText: 'also changed on another device' }).waitFor();
     assert.match(text('overfitting'), /mark: rusty\n---\n\nWritten on the phone\n$/);
     await phone.unroute('**/git/blobs/**');
-    github.libraries['me/notes'].files['notes/overfitting.md'] = Buffer.from(text('overfitting').replace('on the phone', 'on the PC'));
-    await save(phone); await phone.locator('.clash pre', { hasText: 'Written on the PC' }).waitFor();
-    assert.match(text('overfitting'), /Written on the PC/);
+    const before = text('overfitting');
+    for (const [from, to] of [['on the phone', 'on the PC'], ['topic: Basics', 'topic: Trees'], ['mark: rusty', 'mark: rusty\ntags: exam']]) {
+      const theirs = before.replace(from, to); github.libraries['me/notes'].files['notes/overfitting.md'] = Buffer.from(theirs);
+      await save(phone); await phone.locator('.clash pre', { hasText: to.split('\n').at(-1) }).waitFor();
+      assert.equal(text('overfitting'), theirs);
+    }
   });
 
   test('the map counts every note once and draws exactly the links', async t => {
@@ -1102,6 +1171,21 @@ describe('app', { concurrency: 8 }, () => {
     assert.deepEqual(await phone.locator('main > h2, main > .choices a').allTextContents(), ['Forgot (1)', 'Gamma', 'Rusty (1)', 'Beta', 'Not marked (3)', 'Delta', 'Twin', 'Twin', 'Know it (1)', 'Alpha']);
     await phone.click('.choices a:text-is("Beta")'); await phone.locator('main h1', { hasText: 'Beta' }).waitFor();
     assert.ok(!(await phone.isVisible('aside')));
+
+    for (const width of [820, 700, 1280]) { // the map is drawn again for the new size, and as a list when it gets narrow
+      await pc.setViewportSize({ width, height: 680 });
+      await pc.waitForFunction(wide => { const web = document.querySelector('main > .web'); return wide ? web && Math.abs(web.getBoundingClientRect().width / web.viewBox.baseVal.width - 1) < 0.05 : !web && document.querySelector('.choices'); }, width > 760);
+    }
+    await phone.evaluate(() => { location.hash = '#map'; }); await phone.locator('.totals').waitFor();
+    await phone.route('**/graphql', route => route.abort()); await phone.reload(); // no marks to show is not the same as no marks
+    await phone.locator('main .warn', { hasText: "Can't reach GitHub" }).waitFor(); assert.equal(await phone.locator('.totals').count(), 0);
+  });
+
+  test('the new app still works with the page from before an update', async t => {
+    const { github, device } = await start(t), page = await device();
+    await page.route(github.url, async route => { const now = await route.fetch(); await route.fulfill({ response: now, body: (await now.text()).replace(/<a id="map-link".*?<\/a>/, '') }); });
+    await signIn(page, github.url); await open(page, 'Overfitting');
+    assert.equal(await page.locator('#map-link').count(), 0);
   });
 
   test('a script hidden in a note does not run, and nothing can be sent elsewhere', async t => {
