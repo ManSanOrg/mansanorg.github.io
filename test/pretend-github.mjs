@@ -12,11 +12,11 @@ export const shaOf = data => createHash('sha1').update(`blob ${data.length}\0`).
 
 // libraries: { 'owner/name': { private: true, files: { 'notes/a.md': Buffer } } }, keys: { key: { write: true } }
 export async function pretendGitHub({ libraries, keys, port = 0 }) {
-  const state = { libraries, keys, busyNextSave: false };
+  const state = { libraries, keys, busyNextSave: false }, versions = new Map(); // every version that was ever sent or saved
   const server = createServer(async (req, res) => {
     const send = (status, body, type = 'application/json') => res.writeHead(status, { 'content-type': type }).end(type === 'application/json' ? JSON.stringify(body) : body);
     const url = new URL(req.url, 'http://x');
-    const api = /^\/repos\/([^/]+\/[^/]+)\/contents\/(.+)$/.exec(url.pathname);
+    const api = /^\/repos\/([^/]+\/[^/]+)\/(?:contents|git\/(blobs))\/(.+)$/.exec(url.pathname);
     if (!api && url.pathname !== '/graphql') {
       const path = normalize(join(APP, url.pathname === '/' ? 'index.html' : url.pathname));
       try {
@@ -38,13 +38,15 @@ export async function pretendGitHub({ libraries, keys, port = 0 }) {
       const entries = Object.entries(library.files).filter(([path]) => path.startsWith('notes/')).map(([path, data]) => {
         const [name, inFolder] = path.slice(6).split('/');
         if (inFolder) return { name, object: {} }; // a folder is not a Blob
+        versions.set(shaOf(data), data);
         return { name, object: { oid: shaOf(data), text: data.includes(0) ? null : data.subarray(0, 512 * 1024).toString(), isTruncated: data.length > 512 * 1024 } };
       });
       return send(200, { data: { repository: { isPrivate: library.private, object: entries.length ? { entries } : null } } });
     }
 
-    const files = state.libraries[api[1]]?.files, path = decodeURIComponent(api[2]);
-    if (!files) return send(404, { message: 'Not Found' });
+    const files = state.libraries[api[1]]?.files, path = decodeURIComponent(api[3]);
+    if (!files || (api[2] && !versions.has(path))) return send(404, { message: 'Not Found' });
+    if (api[2]) return send(200, { sha: path, encoding: 'base64', content: versions.get(path).toString('base64') });
     if (req.method === 'GET') {
       if (!files[path]) return send(404, { message: 'Not Found' });
       if (req.headers.accept?.includes('raw')) return send(200, files[path], 'application/vnd.github.raw+json');
@@ -63,6 +65,7 @@ export async function pretendGitHub({ libraries, keys, port = 0 }) {
     if (now && !body.sha) return send(422, { message: 'Invalid request.\n\n"sha" wasn\'t supplied.' });
     if (body.sha && body.sha !== now) return send(409, { message: `${path} does not match ${body.sha}` });
     files[path] = Buffer.from(body.content, 'base64');
+    versions.set(shaOf(files[path]), files[path]);
     send(now ? 200 : 201, { content: { sha: shaOf(files[path]) } });
   });
   await new Promise(done => server.listen(port, '127.0.0.1', done));

@@ -80,6 +80,8 @@ export function openLibrary(repo, key) {
     return found && { text: decode(found.content), sha: found.sha };
   }
 
+  const version = async sha => decode((await call(`/repos/${repo}/git/blobs/${sha}`)).content); // the text of one earlier version
+
   // `sha` is the version the edit started from; leave it out for a new note. GitHub refuses the save if that
   // version is no longer the newest, so nothing is overwritten unseen: this throws { clash: true, theirs }.
   // `tried` lists versions sent earlier whose answer may have got lost. Finding one of those is not a clash.
@@ -139,5 +141,5 @@ export function openLibrary(repo, key) {
 
   const file = path => call(contents(path), { headers: { Accept: 'application/vnd.github.raw+json' }, as: 'arrayBuffer', seconds: 300 });
 
-  return { load, save, remove, add, file };
+  return { load, version, save, remove, add, file };
 }

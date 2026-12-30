@@ -1,7 +1,7 @@
 # Learning notes
 
 A web page for reading, searching and editing notes that live in a private GitHub repository.
-It has no server: `store.js` is the only file that talks to GitHub, `app.js` is the screens.
+It has no server: `store.js` is the only file that talks to GitHub, `app.js` is the screens, `web.js` draws the marks and the web of notes.
 
 - A library is a repository with `notes/*.md`, and the pictures and other files they use in `files/`.
 - Sign in with the repository name and a fine-grained access key for it ("Contents: read and write").
