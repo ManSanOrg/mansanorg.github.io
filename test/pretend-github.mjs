@@ -12,7 +12,7 @@ export const shaOf = data => createHash('sha1').update(`blob ${data.length}\0`).
 
 // libraries: { 'owner/name': { private: true, files: { 'notes/a.md': Buffer } } }, keys: { key: { write: true } }
 export async function pretendGitHub({ libraries, keys, port = 0 }) {
-  const state = { libraries, keys, busyNextSave: false }, versions = new Map(); // every version that was ever sent or saved
+  const state = { libraries, keys, busyNextSave: false, looks: 0, loads: 0 }, versions = new Map(); // every version that was ever sent or saved
   const server = createServer(async (req, res) => {
     const send = (status, body, type = 'application/json') => res.writeHead(status, { 'content-type': type }).end(type === 'application/json' ? JSON.stringify(body) : body);
     const url = new URL(req.url, 'http://x');
@@ -41,7 +41,9 @@ export async function pretendGitHub({ libraries, keys, port = 0 }) {
         versions.set(shaOf(data), data);
         return { name, object: { oid: shaOf(data), text: data.includes(0) ? null : data.subarray(0, 512 * 1024).toString(), isTruncated: data.length > 512 * 1024 } };
       });
-      return send(200, { data: { repository: { isPrivate: library.private, object: entries.length ? { entries } : null } } });
+      const oid = shaOf(Buffer.from(JSON.stringify(entries.map(e => [e.name, e.object.oid])))), all = body.query.includes('entries');
+      state[all ? 'loads' : 'looks']++;
+      return send(200, { data: { repository: { isPrivate: library.private, object: entries.length ? { oid, ...(all ? { entries } : {}) } : null } } });
     }
 
     const files = state.libraries[api[1]]?.files, path = decodeURIComponent(api[3]);

@@ -9,14 +9,11 @@ const encode = data => new Promise((done, fail) => { // the browser's own encode
 });
 const decode = base64 => new TextDecoder().decode(Uint8Array.from(atob(base64.replace(/\s/g, '')), c => c.charCodeAt(0)));
 
-const LOAD = `query($owner: String!, $name: String!) {
-  repository(owner: $owner, name: $name) {
-    isPrivate
-    object(expression: "HEAD:notes") {
-      ... on Tree { entries { name object { ... on Blob { oid text isTruncated } } } }
-    }
-  }
+// GitHub names the whole folder by a hash too (its oid), so asking for that alone tells whether anything changed.
+const query = more => `query($owner: String!, $name: String!) {
+  repository(owner: $owner, name: $name) { isPrivate object(expression: "HEAD:notes") { oid ${more} } }
 }`;
+const LOOK = query(''), LOAD = query('... on Tree { entries { name object { ... on Blob { oid text isTruncated } } } }');
 
 // GitHub names each version of a file by this hash of its content, so a version we sent can be recognised later.
 export async function versionOf(data) {
@@ -53,15 +50,20 @@ export function openLibrary(repo, key) {
 
   const contents = path => `/repos/${repo}/contents/${path.split('/').map(encodeURIComponent).join('/')}`;
 
-  // Every note in one request.
-  async function load() {
+  // Every note in one request. With the `state` of an earlier answer it first asks for a few bytes, and returns null when nothing changed since.
+  async function load(state) {
+    if (state && state === (await look(LOOK)).state) return null;
+    return look(LOAD);
+  }
+
+  async function look(query) {
     const [owner, name] = repo.split('/');
-    const { data, errors } = await call('/graphql', { method: 'POST', body: JSON.stringify({ query: LOAD, variables: { owner, name } }) });
+    const { data, errors } = await call('/graphql', { method: 'POST', body: JSON.stringify({ query, variables: { owner, name } }) });
     if (isLimit(errors?.[0]?.message)) throw new Error(SLOW_DOWN);
     if (errors || !data.repository) throw new Error(`GitHub can't open ${repo}. Check the name, and that the key covers this repository. (${errors?.[0]?.message})`);
-    const entries = data.repository.object?.entries ?? [];
+    const { isPrivate, object } = data.repository, entries = object?.entries ?? [];
     return {
-      isPrivate: data.repository.isPrivate,
+      isPrivate, state: object && `${isPrivate} ${object.oid}`,
       notes: entries.filter(e => e.name.endsWith('.md') && e.object?.text != null)
         .map(e => ({ slug: e.name.slice(0, -3), text: e.object.text, sha: e.object.oid, cut: e.object.isTruncated })),
     };

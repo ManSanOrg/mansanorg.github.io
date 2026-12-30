@@ -33,9 +33,10 @@ async function start(t) {
   });
   const contexts = [];
   t.after(async () => { await Promise.all(contexts.map(c => c.close())); github.close(); });
-  const device = async (options = {}) => {
+  const device = async (options = {}, { looks = false } = {}) => {
     const context = await browser.newContext(options);
     contexts.push(context);
+    if (!looks) await context.addInitScript(() => { const later = window.setTimeout; window.setTimeout = (job, wait, ...more) => later(job, wait >= 15000 ? 1e9 : wait, ...more); }); // looks for news only when the test says so
     context.setDefaultTimeout(8000);
     return Object.assign(await context.newPage(), { device: context });
   };
@@ -951,9 +952,8 @@ describe('app', { concurrency: 8 }, () => {
     await page.locator('article [role=status]', { hasText: 'Checking…' }).waitFor();
     await page.click('article a:text-is("Ridge")'); // the last press counts
     answers[0]();
-    await page.locator('article [role=status]').first().waitFor({ state: 'detached' });
-    assert.equal(new URL(page.url()).hash, '#note/links');
     while (!answers[1]) await page.waitForTimeout(20); // one question at a time
+    assert.equal(new URL(page.url()).hash, '#note/links');
     answers[1]();
     await page.waitForFunction(() => document.getElementById('edit-title')?.value === 'Ridge');
     await page.unroute('**/graphql');
@@ -1223,6 +1223,48 @@ describe('app', { concurrency: 8 }, () => {
     await page.route('**/graphql', route => route.abort()); await comeBack(page); await page.locator('#list-message', { hasText: "Can't reach GitHub" }).waitFor();
     await page.unroute('**/graphql'); await page.click('.marks button:text("Rusty")'); // a mark that arrives shows that GitHub can be reached again
     await page.locator('#list-message', { hasText: "Can't reach GitHub" }).waitFor({ state: 'detached' });
+  });
+
+  test('news from the other device comes by itself, and nothing moves while you read or type', async t => {
+    const { github, device, text } = await start(t);
+    const files = github.libraries['me/notes'].files, page = await device({ viewport: { width: 1280, height: 680 } }, { looks: true });
+    files['notes/long.md'] = note('Long', 'Basics', '[[Overfitting]] and [[Recall]]\n\n![dot](../files/dot.gif)', 'mark: rusty\n');
+    const other = (slug, from, to) => { assert.ok(text(slug).includes(from)); files[`notes/${slug}.md`] = Buffer.from(text(slug).replace(from, to)); };
+    const wait = async seconds => { await page.clock.runFor(seconds * 1000); await page.waitForTimeout(250); }, listed = (title, mark) => page.locator(`#list a:has-text("${title}") [data-mark="${mark}"]`).waitFor();
+    await page.clock.install(); await signIn(page, github.url); await open(page, 'Long'); await page.waitForTimeout(200);
+
+    let { looks, loads } = github; await page.evaluate(() => { window.article = document.querySelector('article'); window.list = document.querySelector('#list a'); });
+    await wait(15); await wait(15); assert.deepEqual([github.looks - looks, github.loads - loads], [2, 0]); // nothing new: two small questions, and nothing is drawn
+    assert.ok(await page.evaluate(() => window.list.isConnected));
+    await page.locator('aside a[href="#note/overfitting"]').focus(); await page.evaluate(() => getSelection().selectAllChildren(document.querySelector('article p')));
+    other('overfitting', 'mark: rusty', 'mark: forgot'); await wait(15); await listed('Overfitting', 'forgot');
+    assert.equal(await page.locator('aside a[href="#note/overfitting"]').getAttribute('aria-label'), 'Overfitting, forgot');
+    assert.equal(await page.evaluate(() => document.activeElement.getAttribute('aria-label')), 'Overfitting, forgot');
+    await page.evaluate(() => document.querySelector('article a').focus({ preventScroll: true })); other('long', 'mark: rusty', 'mark: know it'); await wait(15); await page.locator('.marks [aria-pressed=true]', { hasText: 'Know it' }).waitFor();
+    assert.deepEqual(await page.evaluate(() => [window.article.isConnected, document.activeElement.textContent, String(getSelection())]), [true, 'Overfitting', 'Overfitting and Recall']);
+    await page.locator('#list a', { hasText: 'Recall' }).focus(); other('evil', 'Before', 'Changed'); await wait(15); // the keyboard stays in the list too
+    assert.equal(await page.evaluate(() => document.activeElement.getAttribute('href')), '#note/recall');
+    other('long', 'mark: know it', 'mark: forgot'); other('recall', 'title: Recall', 'title: Sensitivity'); await wait(15); // a link that leads nowhere now has to look like it
+    await page.locator('article a.missing', { hasText: 'Recall' }).waitFor(); await page.locator('.marks [aria-pressed=true]', { hasText: 'Forgot' }).waitFor();
+
+    await page.click('.marks button:text("Rusty")'); await page.locator('.marks [aria-pressed=true]', { hasText: 'Rusty' }).waitFor();
+    other('long', 'mark: rusty', 'mark: forgot'); await wait(15); await page.locator('.marks [aria-pressed=true]', { hasText: 'Forgot' }).waitFor(); // exactly as it was before this mark, and still news
+
+    await page.click('main a.button'); await page.fill('#edit-body', 'Typing'); await page.evaluate(() => document.getElementById('edit-body').setSelectionRange(2, 4));
+    other('overfitting', 'mark: forgot', 'mark: know it'); await wait(15); await listed('Overfitting', 'know it');
+    assert.deepEqual(await page.evaluate(() => { const box = document.activeElement; return [box.id, box.value, box.selectionStart, box.selectionEnd]; }), ['edit-body', 'Typing', 2, 4]);
+    await page.click('text=Cancel').catch(() => {}); await page.evaluate(() => { location.hash = '#note/overfitting'; }); await page.locator('main h1', { hasText: 'Overfitting' }).waitFor();
+
+    ({ looks } = github); await page.evaluate(() => Object.defineProperty(document, 'hidden', { value: true, configurable: true })); await wait(60); assert.equal(github.looks, looks); // not on the screen: it asks nothing
+    await page.evaluate(() => { delete document.hidden; dispatchEvent(new Event('focus')); }); await page.waitForTimeout(250); assert.equal(github.looks, looks + 1);
+
+    const lost = page.locator('#list-message', { hasText: "Can't reach GitHub" });
+    await page.route('**/graphql', route => route.abort()); await wait(15); assert.equal(await lost.count(), 0); await wait(30); await lost.waitFor(); // one failure alone is no message
+    await page.unroute('**/graphql'); await page.evaluate(() => dispatchEvent(new Event('online'))); await lost.waitFor({ state: 'detached' });
+
+    const refuse = times => page.route('**/graphql', route => route.fulfill({ status: 401, json: { message: 'Bad credentials' } }), { times });
+    await refuse(1); await wait(15); await wait(3); assert.ok(await page.isVisible('#list')); assert.ok(await page.evaluate(() => localStorage.library)); // one odd answer does not throw the key away
+    await refuse(2); await wait(15); await wait(3); await page.locator('#signin-message', { hasText: 'does not accept this key' }).waitFor();
   });
 
   test('the map counts every note once and draws exactly the links', async t => {

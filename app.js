@@ -11,7 +11,7 @@ const el = (tag, props = {}, ...kids) => {
 const PICTURES = { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp', avif: 'image/avif' };
 const TEMPLATE = '\n\n## When to use it\n\n\n\n## What goes wrong\n\n\n\n## Example\n\n```python\n\n```\n\n## Recall questions\n\n1. \n2. \n';
 
-let library = null, repo = '', notes = new Map(), fetched = new Map(), loadError = '', isPublic = false, saves = 0;
+let library = null, repo = '', notes = new Map(), fetched = new Map(), loadError = '', isPublic, saves = 0, state = '';
 
 // ---- Note files: a few "name: value" lines between --- marks, then the text ----
 
@@ -103,6 +103,7 @@ function linkTo(name) {
     const link = event.currentTarget, here = location.href, press = ++presses;
     if (link.nextElementSibling?.role !== 'status') link.after(el('small', { role: 'status', className: 'quiet', textContent: ' Checking…' }));
     await refresh(); // the other device may have made it meanwhile
+    if (link.nextElementSibling?.role === 'status') link.nextElementSibling.remove();
     if (press === presses && location.href === here) location.href = notesNamed(name).length ? linkTo(name).href : link.href;
   } });
 }
@@ -132,7 +133,7 @@ window.addEventListener('beforeunload', event => { if (unkept.size || saving.siz
 
 function showSignIn(message = '') {
   leaveEditor();
-  library = null;
+  library = null; state = '';
   notes.clear(); fetched.clear();
   $('main').replaceChildren(); $('list').replaceChildren(); $('search').value = '';
   $('app').hidden = true; $('signin').hidden = false;
@@ -181,17 +182,19 @@ $('signout').addEventListener('click', () => signOut());
 
 function take(loaded) {
   notes = new Map(loaded.notes.map(n => [n.slug, notes.get(n.slug)?.sha === n.sha ? notes.get(n.slug) : parse(n)]));
-  isPublic = !loaded.isPrivate;
+  isPublic = !loaded.isPrivate; state = loaded.state;
   loadError = '';
 }
 
+function countSave() { saves++; state = ''; } // the other device may put back exactly what was there before this save, and that is news too
+
 // One question at a time, so an older answer never replaces a newer one. It is asked again when something happened meanwhile.
-let asking = null;
-function refresh() {
-  if (asking?.from === library) asking.again = true;
-  else {
-    const mine = asking = { from: library };
-    mine.done = ask(mine).finally(() => { if (asking === mine) asking = null; });
+// `quiet` is for looking by itself: then one failure alone is not worth a message.
+let asking = null, missed = 0;
+function refresh({ quiet = false } = {}) {
+  if (asking?.from === library) { if (!quiet) { asking.again = true; asking.quiet = false; } } else {
+    const mine = asking = { from: library, quiet };
+    mine.done = ask(mine).finally(() => { if (asking === mine) asking = null; planLook(); });
   }
   return asking.done;
 }
@@ -199,22 +202,60 @@ function refresh() {
 async function ask(mine) {
   do {
     mine.again = false;
-    const before = saves;
+    const before = saves, old = notes, message = `${loadError}${isPublic}`;
     try {
-      const loaded = await mine.from.load();
+      const loaded = await mine.from.load(state);
       if (mine.from !== library) return;
       if (before !== saves) { mine.again = true; continue; } // a save finished meanwhile, so this answer is old
-      take(loaded);
+      if (loaded) take(loaded);
+      loadError = ''; missed = 0;
     } catch (e) {
       if (mine.from !== library) return;
+      if (e.status === 401 && !mine.refused) { // signing out forgets the key, so one odd answer is not enough
+        mine.refused = mine.again = true;
+        await new Promise(done => { setTimeout(done, 2000); });
+        if (mine.from !== library) return;
+        continue;
+      }
+      missed++;
       if (e.status === 401 && !$('editor')) return signOut(e.message);
+      if (mine.quiet && missed < 2) continue;
       loadError = e.message;
     }
-    drawList();
-    if (!$('editor')) show();
+    showNews(old, message !== `${loadError}${isPublic}`);
   } while (mine.again);
 }
 
+// Draws only what changed, so that nothing moves, and nothing selected or focused gets lost, while you read.
+const namesOf = some => JSON.stringify([...some.values()].map(n => [n.slug, n.title, n.old]));
+function showNews(old, newMessage) {
+  const changed = old.size !== notes.size || [...notes].some(([slug, note]) => old.get(slug) !== note);
+  if (!changed && !newMessage) return;
+  drawList();
+  if ($('editor')) return;
+  const [page, slug] = route(), note = notes.get(slug), was = old.get(slug);
+  if (page !== 'note' || !note || !was || withMark(note, '') !== withMark(was, '') || namesOf(old) !== namesOf(notes)) return show();
+  swap('aside', ...webOf(note));
+  if (note !== was) swap('.marks', markButtons(note));
+}
+
+function swap(part, ...fresh) { // the keyboard stays where it was
+  const old = $('main').querySelector(part), at = old ? [...old.querySelectorAll('a, button')].indexOf(document.activeElement) : -1;
+  old?.replaceWith(...fresh);
+  if (at >= 0) fresh[0]?.querySelectorAll('a, button')[at]?.focus({ preventScroll: true });
+}
+
+// While the app is on the screen it looks for news from the other device: every 15 seconds, and less often while GitHub can't be reached.
+let nextLook;
+function look() {
+  if (!document.hidden && !$('app').hidden && !saving.size) refresh({ quiet: true }); else planLook();
+}
+function planLook() { // after every answer, so questions never pile up
+  clearTimeout(nextLook);
+  nextLook = setTimeout(look, 15000 * 2 ** Math.min(missed, 4));
+}
+window.addEventListener('focus', look);
+window.addEventListener('online', look);
 document.addEventListener('visibilitychange', () => { if (!document.hidden && !$('app').hidden) refresh(); });
 
 // ---- List and search ----
@@ -240,12 +281,14 @@ function drawList() {
     if ([noteLink(n), editLink(n.slug)].includes(location.hash)) link.setAttribute('aria-current', 'page');
     list.push(link);
   }
+  const at = $('list').contains(document.activeElement) && document.activeElement.getAttribute('href');
   $('list').replaceChildren(...list);
+  if (at) list.find(entry => entry.getAttribute('href') === at)?.focus({ preventScroll: true }); // the keyboard stays where it was
   $('map-link')?.setAttribute('aria-current', route()[0] === 'map' ? 'page' : 'false'); // for some minutes after an update a browser may still have the old page
 
   const message = loadError || (isPublic && 'Anyone can read this library. Make the repository private on GitHub.')
     || (!found.length && (words.length ? 'No note matches.' : 'No notes yet. Add your first one.')) || '';
-  $('list-message').replaceChildren(message, ...(loadError ? [' ', el('button', { className: 'plain', textContent: 'Try again', onclick: refresh })] : []));
+  $('list-message').replaceChildren(message, ...(loadError ? [' ', el('button', { className: 'plain', textContent: 'Try again', onclick: () => refresh() })] : []));
   $('list-message').className = loadError || isPublic ? 'warn' : '';
 }
 
@@ -395,7 +438,7 @@ function markButtons(note, problem = '') {
     let saved, words = '';
     try {
       saved = await saveMark(home, note, note.mark === mark ? '' : mark); // pressing it again takes the mark away
-      saves++;
+      countSave();
     } catch (e) { words = `Mark not saved: ${e.message}`; }
     saving.delete(job);
 
@@ -408,7 +451,7 @@ function markButtons(note, problem = '') {
     if (saved && (!newest || loadError)) refresh();
     if (saved && newest && (page === 'map' || (here && withMark(saved, '') !== withMark(note, '')))) return show(); // the text is newer too
     if (page !== 'note' || !notes.has(open)) return;
-    $('main').querySelector('aside')?.replaceWith(...webOf(notes.get(open))); // only what shows marks, so the reader keeps their place
+    swap('aside', ...webOf(notes.get(open))); // only what shows marks, so the reader keeps their place
     if (open !== slug) return;
     const fresh = markButtons(notes.get(slug), here ? words : '');
     $('main').querySelector('.marks')?.replaceWith(fresh);
@@ -585,7 +628,7 @@ function showEditor(slug, note, key, left, release) {
       if (library && !$('app').hidden) refresh();
       return;
     }
-    saves++;
+    countSave();
     if (saved) notes.set(name, parse({ slug: name, ...saved })); else notes.delete(name);
     if (form.isConnected) return location.replace(saved ? `#note/${encodeURIComponent(name)}` : '#');
     drawList(); // the reader went elsewhere meanwhile, so leave them there
@@ -773,3 +816,4 @@ if (saved) {
   $('library').textContent = repo;
   refresh();
 } else showSignIn();
+look();
