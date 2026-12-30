@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { after, before, describe, test } from 'node:test';
-import { chromium } from 'playwright-core';
+import { launch } from './browser.mjs';
 import { pretendGitHub, shaOf } from './pretend-github.mjs';
 
 const note = (title, topic, body, more = '') => Buffer.from(`---\ntitle: ${title}\nsubject: Machine learning\ntopic: ${topic}\n${more}---\n\n${body}\n`);
@@ -16,7 +16,7 @@ const EVIL = `Before
 After`;
 
 let browser;
-before(async () => { browser = await chromium.launch({ channel: 'msedge' }); });
+before(async () => { browser = await launch(); });
 after(() => browser.close());
 
 async function start(t) {
