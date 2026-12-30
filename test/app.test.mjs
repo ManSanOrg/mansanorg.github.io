@@ -376,7 +376,7 @@ describe('app', { concurrency: 8 }, () => {
     assert.equal(await one.inputValue('#edit-body'), 'Then tab two');
     await says(two, 'typing here is switched off');
     assert.ok(await two.isDisabled('#edit-body'));
-    await save(one); await one.locator('article', { hasText: 'Then tab two' }).waitFor();
+    await save(one); await one.locator('article', { hasText: 'Then tab two' }).waitFor({ timeout: 20_000 }); // slow when many tests run at once
     assert.match(text('overfitting'), /Then tab two/);
 
     await one.click('text=New note'); await one.fill('#edit-title', 'Tab one note');
@@ -752,7 +752,7 @@ describe('app', { concurrency: 8 }, () => {
     await load('ridge notes.md', '# Ridge *regression*\r\n\r\nShrinks the weights.\r\n\r\n## Why\r\n');
     await page.waitForFunction(() => document.getElementById('edit-title').value === 'Ridge regression');
     await page.fill('#edit-topic', 'Regression');
-    const full = '---\ntitle: Lasso\nsubject: Machine learning\ntopic: Regression\nmark: rusty\n---\n\n# Not the title\n';
+    const full = '---\ntitle: Lasso\nsubject: Machine learning\ntopic: Regression\nmark: rusty\nold-names: ["L1"]\n---\n\n# Not the title\n';
     await load('lasso.md', full); // asks first, and "no" keeps what was there
     assert.equal(await page.inputValue('#edit-title'), 'Ridge regression');
     await save(page); await page.locator('article h2', { hasText: 'Why' }).waitFor();
@@ -922,14 +922,18 @@ describe('app', { concurrency: 8 }, () => {
   test('old names stay in an edit from before the app knew them, and in every form typed by hand', async t => {
     const { github, device, text } = await start(t);
     const files = github.libraries['me/notes'].files;
-    const forms = { a: 'old-names: ["One, two","Three"]', b: "old-names: [One, 'Three']", c: 'old-names:\n  - "One"\n  - Three', d: 'old-names: One\nold-names: Three', e: 'old-names:\n- One\n- Three' };
-    for (const [slug, line] of Object.entries(forms)) files[`notes/${slug}.md`] = note(`Form ${slug}`, 'Basics', 'Text', `${line}\nmark: rusty\n`);
+    const forms = { // [the lines in the file, the names in it, the lines that must stay as they are]
+      a: ['old-names: ["One, two","Three"]', ['One, two', 'Three']], b: ["old-names: [One, 'Three']"], c: ['old-names:\n  - "One"\n  - Three'], d: ['old-names: One\nold-names: Three'], e: ['old-names:\n- One\n- Three'],
+      f: ['old-names: ["\\"Fit\\" and \\"predict\\""]', ['"Fit" and "predict"']], g: ['old-names: "One, two"', ['One, two']],
+      h: ['tags:\n  - exam\n  - week 1\nold-names:\n  - One\n  - Three', undefined, 'tags:\n  - exam\n  - week 1\n'],
+    };
+    for (const [slug, [line]] of Object.entries(forms)) files[`notes/${slug}.md`] = note(`Form ${slug}`, 'Basics', 'Text', `${line}\nmark: rusty\n`);
     const page = await device();
     await signIn(page, github.url);
-    for (const slug of Object.keys(forms)) {
+    for (const [slug, [, names = ['One', 'Three'], others = '']] of Object.entries(forms)) {
       await edit(page, `Form ${slug}`, 'New text'); await beforeOldNames(page, slug); await save(page);
       await page.locator('article', { hasText: 'New text' }).waitFor();
-      assert.equal(text(slug), `---\ntitle: Form ${slug}\nsubject: Machine learning\ntopic: Basics\nmark: rusty\nold-names: ["${slug === 'a' ? 'One, two' : 'One'}","Three"]\n---\n\nNew text\n`);
+      assert.equal(text(slug), `---\ntitle: Form ${slug}\nsubject: Machine learning\ntopic: Basics\n${others}mark: rusty\nold-names: ${JSON.stringify(names)}\n---\n\nNew text\n`);
     }
   });
 
@@ -988,6 +992,21 @@ describe('app', { concurrency: 8 }, () => {
     await page.click('article a:text-is("Lasso")');
     await page.locator('article', { hasText: 'Made on the PC' }).waitFor();
     assert.equal(text('lasso-2'), undefined);
+  });
+
+  test('the link to a new note that is still being saved opens that note, not an empty one', async t => {
+    const { github, device } = await start(t);
+    github.libraries['me/notes'].files['notes/links.md'] = note('Links', 'Basics', '[[Lasso]]');
+    const page = await device(PHONE);
+    await signIn(page, github.url);
+    await open(page, 'Links'); await page.click('article a');
+    await page.fill('#edit-body', 'Written just now');
+    const confirm = await holdSaves(page);
+    await save(page); await says(page, 'Saving');
+    await page.evaluate(() => { location.hash = '#note/links'; }); await page.click('article a');
+    await page.locator('main', { hasText: 'Your last edit is still being saved.' }).waitFor();
+    confirm();
+    await page.locator('article', { hasText: 'Written just now' }).waitFor();
   });
 
   test('a script hidden in a note does not run, and nothing can be sent elsewhere', async t => {

@@ -25,9 +25,11 @@ function splitHead(head) {
     mine = first || (mine && /^\s*- |^\s+\S/.test(line));
     if (!mine) { others.push(line); continue; }
     const value = line.replace(/^old-names:|^\s*- /, '').trim();
-    try { names.push(...JSON.parse(value).map(String)); } catch { names.push(...(first ? value.replace(/^\[|\]$/g, '').split(',') : [value])); }
+    try { names.push(...[JSON.parse(value)].flat().map(String)); } catch { // typed by hand, so quotes around a name are not part of it
+      names.push(...(first ? value.replace(/^\[|\]$/g, '').split(',') : [value]).map(n => n.trim().replace(/^(["'])(.*)\1$/, '$2')));
+    }
   }
-  return { others, names: names.map(n => n.trim().replace(/^(["'])(.*)\1$/, '$2')).filter(Boolean) };
+  return { others, names: names.map(n => n.trim()).filter(Boolean) };
 }
 
 function parse({ slug, text, sha, cut }) {
@@ -396,7 +398,7 @@ async function openEditor(slug, title = '') {
         }
         if (left.signal.aborted || lost) return;
         const note = slug ? notes.get(slug) : { ...BLANK, title };
-        if (slug && !canEdit(slug)) { setTimeout(show); return; } // deleted or too long by now
+        if (slug ? !canEdit(slug) : title && !readDraft('') && notesNamed(title).length) { setTimeout(show); return; } // deleted, too long or already written by now
         drawList();
         await new Promise(release => { editor = showEditor(slug, note, key, left.signal, release); });
       });
