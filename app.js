@@ -1,5 +1,5 @@
-import { openLibrary, versionOf } from './store.js';
-import { dot, drawWeb } from './web.js';
+import { openLibrary, versionOf } from './store.js?v=6b323c5a';
+import { SMALL, belowHeight, dot, drawWeb, fitsIn } from './web.js?v=58db8e9f';
 const { marked, DOMPurify, katex } = globalThis;
 
 const $ = id => document.getElementById(id);
@@ -294,7 +294,7 @@ function drawList() {
 
 $('search').addEventListener('input', drawList);
 
-// ---- Pages: #note/<slug>, #edit/<slug>, #new, #new/<title>, #which/<name>, #map ----
+// ---- Pages: #note/<slug>, #edit/<slug>, #new, #new/<title>, #which/<name>, #map, #map/<subject and topic> ----
 
 const editLink = slug => (slug ? `#edit/${encodeURIComponent(slug)}` : '#new');
 
@@ -315,7 +315,7 @@ function show() {
   else if (page === 'new') openEditor('', slug);
   else if (page === 'edit' && canEdit(slug)) openEditor(slug);
   else if (named) showWhich(slug);
-  else if (page === 'map') showMap();
+  else if (page === 'map') showMap(slug);
   else if (note) showNote(note);
   else $('main').replaceChildren(backLink(), el('p', { className: 'quiet', textContent: page ? loadError || 'This note is not here.' : 'Choose a note from the list.' }));
 }
@@ -474,39 +474,79 @@ async function saveMark(library, note, mark) {
   }
 }
 
-function webOf(note) { // this note and the ones linked with it, shown beside it on wide screens
+function webOf(note) { // this note and the ones linked with it, shown beside it on wide screens and below it on others
   const lines = linked().filter(pair => pair.includes(note)), near = [note, ...lines.flat().filter(n => n !== note)];
   if (!lines.length) return [];
   return [el('aside', {}, el('h2', { textContent: 'Linked notes' }),
     drawWeb(near, lines, { width: 280, height: 160 + 44 * lines.length, label: 'Linked notes', here: note, linkTo: noteLink }))];
 }
 
-let drawnFor = innerWidth, redraw;
+const screen = () => [document.documentElement.clientWidth, document.documentElement.clientHeight]; // unlike innerHeight, this stays the same when a phone hides its address bar
+let drawnFor = String(screen()), redraw;
 window.addEventListener('resize', () => {
-  if (innerWidth === drawnFor) return; // a phone also says this when its address bar hides
-  drawnFor = innerWidth; clearTimeout(redraw);
+  if (String(screen()) === drawnFor) return;
+  drawnFor = String(screen()); clearTimeout(redraw);
   redraw = setTimeout(() => { if (route()[0] === 'map' && !$('app').hidden) show(); }, 150);
 });
 
-function showMap() {
+const VIEWS = { topics: 'Topics', web: 'Whole web' };
+let view = null; try { view = localStorage.getItem('view'); } catch { /* the start of the app explains it */ }
+
+// All topics as bubbles, or (with the address of a topic) one topic with its notes. Or every note in one web.
+function showMap(address) {
   const all = [...notes.values()].sort((a, b) => a.subject.localeCompare(b.subject) || a.topic.localeCompare(b.topic) || a.title.localeCompare(b.title));
-  const row = (name, some, tag = 'td') => el('tr', {}, el('th', { scope: 'row', textContent: name }), ...Object.keys(MARKS).map(mark => el(tag, { textContent: some.filter(n => n.mark === mark).length })));
-  const several = new Set(all.map(n => n.subject)).size > 1, topics = Map.groupBy(all, n => [...(several ? [n.subject || 'No subject'] : []), n.topic || 'No topic'].join(': '));
-  const narrow = !matchMedia('(min-width: 761px)').matches, width = Math.max(420, $('main').clientWidth - 80); // the same width as in style.css
-  const parts = [backLink(), el('h1', { textContent: 'What I know' }),
-    ...(loadError || !all.length ? [el('p', { className: loadError ? 'warn' : 'quiet', textContent: loadError ? `${loadError}${all.length ? ' This may not be the newest.' : ''}` : 'No notes yet.' })] : [])];
-  if (all.length) {
-    parts.push(el('table', { className: 'totals' },
+  const keyOf = n => `${n.subject}\n${n.topic}`, topics = Map.groupBy(all, keyOf), one = topics.get(address), several = new Set(all.map(n => n.subject)).size > 1;
+  const inFull = n => `${n.subject || 'No subject'}: ${n.topic || 'No topic'}`, shared = n => [...topics.values()].filter(([other]) => other.topic === n.topic).length > 1;
+  const nameOf = ([n]) => (shared(n) ? inFull(n) : n.topic || 'No topic');
+
+  const narrow = !matchMedia('(min-width: 761px)').matches, [, high] = screen(), lines = linked(); // the same width as in style.css
+  const wide = $('main').clientWidth - (narrow ? 36 : 80), room = high - (narrow ? 205 : one ? 225 : 175); // what is left below the title and the switch
+  const scaleFor = need => [1.5, 1.4, 1.3, 1.2, 1.1, 1].find(s => need(wide / s) * s <= room); // as big as fits without scrolling; letters never get smaller than normal
+  const web = (need, items, pairs, props) => {
+    const scale = scaleFor(need) ?? 1, width = Math.round(wide / scale);
+    return drawWeb(items, pairs, { width, height: Math.round(Math.max(need(width), room / scale)), linkTo: item => (item.notes ? `#map/${encodeURIComponent(item.key)}` : noteLink(item)), ...props });
+  };
+  const forNotes = some => width => Math.max(110, some.length * 17000 / width);
+  const pairsOf = endOf => { // the lines between what the notes belong to, each once
+    const pairs = lines.map(pair => pair.map(endOf)).filter(([a, b]) => a !== b);
+    return pairs.filter(([a, b], i) => pairs.findIndex(pair => pair.includes(a) && pair.includes(b)) === i);
+  };
+  const oneTopic = () => {
+    const near = new Map([...topics].map(([key, some]) => [key, { key, title: nameOf(some), notes: some, r: SMALL.r }]));
+    const pairs = pairsOf(n => (one.includes(n) ? n : near.get(keyOf(n)))).filter(pair => pair.some(end => !end.notes)), below = [...new Set(pairs.flat().filter(end => end.notes))];
+    return web(width => forNotes(one)(width) + belowHeight(below.length, width), one, pairs, { below, label: nameOf(one), keep: address });
+  };
+  const allTopics = () => { // big bubbles with their names inside when they fit on the screen, otherwise small ones
+    const radius = width => Math.max(47, Math.min(64, width / 6)), big = width => { const size = 2 * radius(width) + 16; return Math.max(size, topics.size * size ** 2 * 2.6 / width); };
+    const scale = scaleFor(big), r = scale && Math.floor(radius(wide / scale)), inside = !!scale && [...topics.values()].every(some => fitsIn(nameOf(some), r));
+    const bubbles = new Map([...topics].map(([key, some]) => [key, { key, title: nameOf(some), notes: some, inside, r: inside ? r : SMALL.r }]));
+    return web(inside ? big : width => Math.max(SMALL.high, topics.size * SMALL.wide * SMALL.high * 1.5 / width), [...bubbles.values()], pairsOf(n => bubbles.get(keyOf(n))), { label: 'Topics and their links', keep: 'topics' });
+  };
+
+  const parts = [one ? el('a', { className: 'back up', href: '#map', textContent: '‹ What I know' }) : backLink(), el('h1', { textContent: one ? nameOf(one) : 'What I know' })];
+  if (loadError || !all.length) parts.push(el('p', { className: loadError ? 'warn' : 'quiet', textContent: loadError ? `${loadError}${all.length ? ' This may not be the newest.' : ''}` : 'No notes yet.' }));
+  if (all.length && address && !one) parts.push(el('p', { className: 'quiet', textContent: 'This topic is not here any more.' }));
+  if (one) parts.push(oneTopic());
+  else if (all.length) {
+    const shown = Object.hasOwn(VIEWS, view) ? view : matchMedia('(pointer: coarse)').matches ? 'topics' : 'web'; // a phone starts with the topics, also when it is turned
+    parts.push(el('div', { className: 'marks views', role: 'group', ariaLabel: 'How to show your notes' }, ...Object.entries(VIEWS).map(([name, textContent]) => el('button', { type: 'button', textContent, ariaPressed: String(name === shown), onclick: () => {
+      view = name; try { localStorage.setItem('view', name); } catch { /* no room: chosen again next time */ }
+      if (address) history.replaceState(null, '', '#map');
+      show(); $('main').querySelector('.views [aria-pressed=true]').focus({ preventScroll: true });
+    } }))),
+    shown === 'topics' ? allTopics() : web(forNotes(all), all, lines, { label: 'All notes and their links', keep: 'web' }),
+    el('table', { className: 'totals' },
       el('thead', {}, el('tr', {}, el('th', { scope: 'col', textContent: 'Topic' }), ...Object.entries(MARKS).map(([mark, name]) => el('th', { scope: 'col' }, dot(mark), name)))),
-      el('tbody', {}, ...[...topics].map(([name, some]) => row(name, some))),
-      el('tfoot', {}, row('All notes', all))));
+      ...[['tbody', [...topics.values()].map(some => [several ? inFull(some[0]) : some[0].topic || 'No topic', some])], ['tfoot', [['All notes', all]]]].map(([part, rows]) => el(part, {}, ...rows.map(([name, some]) =>
+        el('tr', {}, el('th', { scope: 'row', textContent: name }), ...Object.keys(MARKS).map(mark => el('td', { textContent: some.filter(n => n.mark === mark).length }))))))));
     if (narrow) parts.push(...['forgot', 'rusty', '', 'know it'].flatMap(mark => {
       const some = all.filter(n => n.mark === mark);
       return some.length ? [el('h2', {}, dot(mark), `${MARKS[mark]} (${some.length})`), el('ul', { className: 'choices' }, ...some.map(n => el('li', {}, el('a', { href: noteLink(n), textContent: n.title }))))] : [];
     }));
-    else parts.push(drawWeb(all, linked(), { width, height: Math.round(Math.max(460, 130 * Math.sqrt(all.length))), label: 'All notes and their links', linkTo: noteLink }));
   }
+  const at = $('main').contains(document.activeElement) && document.activeElement.getAttribute('href');
   $('main').replaceChildren(...parts); // all at once, so the reader keeps their place
+  if (at) [...$('main').querySelectorAll('a')].find(link => link.getAttribute('href') === at)?.focus({ preventScroll: true });
 }
 
 // ---- Adding files ----

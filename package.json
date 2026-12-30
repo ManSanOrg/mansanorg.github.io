@@ -4,6 +4,7 @@
   "type": "module",
   "scripts": {
     "pretend": "node test/pretend-github.mjs",
+    "stamp": "node test/stamp.mjs",
     "test": "node --test test/"
   },
   "devDependencies": {

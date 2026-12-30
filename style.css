@@ -6,6 +6,7 @@
 }
 * { box-sizing: border-box; min-width: 0; }
 [hidden] { display: none !important; }
+html { scrollbar-gutter: stable; } /* so a scroll bar that comes does not make the web smaller */
 body { margin: 0; background: var(--bg); color: var(--ink); font: 16px/1.6 "Segoe UI", system-ui, sans-serif; }
 a { color: var(--mint); }
 a.missing { color: var(--quiet); text-decoration-style: dashed; }
@@ -60,6 +61,7 @@ nav > .quiet { margin: 22px 8px 0; overflow-wrap: anywhere; }
 main { padding: 28px 40px 60px; }
 main > * { max-width: 780px; }
 .back { display: none; }
+.back.up { display: inline-flex; }
 h1 { font-size: 42px; line-height: 1.1; margin: 14px 0; font-weight: 600; overflow-wrap: anywhere; }
 .choices { list-style: none; padding: 0; }
 .choices a { display: flex; align-items: center; min-height: 44px; overflow-wrap: anywhere; }
@@ -85,17 +87,22 @@ main > .choices { margin: 4px 0 0; }
 
 .web { display: block; width: 100%; height: auto; }
 main > .web { max-width: none; }
-.web line { stroke: var(--line); stroke-width: 1.5; }
+.web .line { fill: none; stroke: var(--line); stroke-width: 1.5; }
+.web .faint { opacity: .45; }
 .web a { fill: var(--sideink); }
 .web .press { fill: transparent; }
+.web .topic { fill: var(--field); }
+.web .gap { fill: var(--bg); }
+.web .arc { stroke-width: 6; }
+.web .name { stroke: none; font-weight: 600; }
+.web .name tspan:last-child { font-weight: 400; }
 .web [data-mark] circle { fill: var(--bg); }
 .web text { font-size: 13px; text-anchor: middle; stroke: var(--bg); stroke-width: 4px; paint-order: stroke; stroke-linejoin: round; }
 .web a:hover text, .web a[aria-current] text { fill: var(--mint); }
-aside { display: none; }
+aside { max-width: 340px; }
 aside h2 { font-size: 14px; color: var(--quiet); font-weight: 600; margin: 28px 0 10px; }
 @media (min-width: 1200px) {
   main > .beside:has(aside) { display: grid; grid-template-columns: minmax(0, 780px) 280px; gap: 32px; max-width: none; align-items: start; }
-  aside { display: block; }
 }
 
 article h1, article h2, article h3 { font-size: 20px; line-height: 1.3; margin: 28px 0 6px; font-weight: 600; }
@@ -126,6 +133,7 @@ article :is(p, ul, ol, blockquote):has([data-formula=inline]) { overflow-x: auto
   h1 { font-size: 33px; }
   .marks { display: grid; grid-template-columns: repeat(3, 1fr); }
   .marks button { justify-content: center; padding-inline: 4px; }
+  .marks.views { grid-template-columns: 1fr 1fr; }
   .marks small { grid-column: 1 / -1; }
   .marks small:empty { display: none; }
   .marks small.quiet { position: absolute; clip-path: inset(50%); } /* "Saving…" is only read aloud here: a line that comes and goes would move the text */

@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import { after, before, describe, test } from 'node:test';
 import { launch } from './browser.mjs';
 import { pretendGitHub, shaOf } from './pretend-github.mjs';
+import { stamped } from './stamp.mjs';
 
 const note = (title, topic, body, more = '') => Buffer.from(`---\ntitle: ${title}\nsubject: Machine learning\ntopic: ${topic}\n${more}---\n\n${body}\n`);
 const GIF = Buffer.from('R0lGODlhAQABAIAAAP8AAAAAACH5BAAAAAAALAAAAAABAAEAAAICRAEAOw==', 'base64');
@@ -70,6 +71,10 @@ async function beforeOldNames(page, slug) { // makes the unsaved edit look like 
   await page.evaluate(key => { const draft = JSON.parse(localStorage[key]); delete draft.was; delete draft.old; localStorage[key] = JSON.stringify(draft); }, `draft:me/notes:${slug}`);
   await page.reload(); await page.locator('#edit-body').waitFor();
 }
+const linesOf = (page, web) => page.locator(web).evaluate(svg => { // the two dots or bubbles at the ends of each line
+  const at = new Map([...svg.querySelectorAll('a')].map(a => [a.getAttribute('transform').match(/[\d.]+/g).join(), decodeURIComponent(a.getAttribute('href')).split(/[/\n]/).at(-1)]));
+  return [...svg.querySelectorAll('.line')].map(line => { const n = line.getAttribute('d').match(/[-\d.]+/g); return [n.slice(0, 2), n.slice(-2)].map(end => at.get(end.join())).sort().join('-'); }).sort();
+});
 const comeBack = page => page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
 
 describe('app', { concurrency: 8 }, () => {
@@ -1278,25 +1283,20 @@ describe('app', { concurrency: 8 }, () => {
     const [pc, phone] = [await device({ viewport: { width: 1280, height: 680 } }), await device(PHONE)];
     await signIn(pc, github.url); await signIn(phone, github.url);
     const totals = page => page.locator('.totals tbody tr, .totals tfoot tr').evaluateAll(rows => rows.map(row => [...row.children].map(cell => cell.textContent).join(' ')));
-    const lines = (page, web) => page.locator(web).evaluate(svg => { // the two dots at the ends of each line
-      const at = new Map([...svg.querySelectorAll('a')].map(a => [a.getAttribute('transform').match(/[\d.]+/g).join(), a.getAttribute('href').slice(6)]));
-      return [...svg.querySelectorAll('line')].map(l => [['x1', 'y1'], ['x2', 'y2']].map(end => at.get(end.map(k => l.getAttribute(k)).join())).sort().join('-')).sort();
-    });
     await pc.click('#map-link'); await pc.locator('main > .web').waitFor();
     assert.deepEqual(await totals(pc), ['Basics 1 1 0 0', 'Trees 0 0 1 3', 'All notes 1 1 1 3']);
-    assert.deepEqual(await lines(pc, 'main > .web'), ['a-b', 'a-c', 'c-d']);
+    assert.deepEqual(await linesOf(pc, 'main > .web'), ['a-b', 'a-c', 'c-d']);
     assert.deepEqual((await pc.locator('.web a').evaluateAll(all => all.map(a => a.getAttribute('aria-label')))).sort(), ['Alpha, know it', 'Beta, rusty', 'Delta, not marked', 'Gamma, forgot', 'Twin, not marked', 'Twin, not marked']);
     assert.ok(await pc.isVisible('text=New note')); // opening the map does not scroll the list
     await pc.locator('.web a[href="#note/c"]').click(); await pc.locator('main h1', { hasText: 'Gamma' }).waitFor();
-    assert.deepEqual(await lines(pc, 'aside .web'), ['a-c', 'c-d']);
+    assert.deepEqual(await linesOf(pc, 'aside .web'), ['a-c', 'c-d']);
     await pc.locator('aside .web a[href="#note/d"]').click(); await pc.locator('main h1', { hasText: 'Delta' }).waitFor();
 
     await phone.click('#map-link'); await phone.locator('.choices').first().waitFor();
-    assert.equal(await phone.locator('.web').count(), 0);
     assert.deepEqual(await totals(phone), await totals(await (async () => { await pc.click('#map-link'); await pc.locator('main > .web').waitFor(); return pc; })()));
     assert.deepEqual(await phone.locator('main > h2, main > .choices a').allTextContents(), ['Forgot (1)', 'Gamma', 'Rusty (1)', 'Beta', 'Not marked (3)', 'Delta', 'Twin', 'Twin', 'Know it (1)', 'Alpha']);
     await phone.click('.choices a:text-is("Beta")'); await phone.locator('main h1', { hasText: 'Beta' }).waitFor();
-    assert.ok(!(await phone.isVisible('aside')));
+    assert.ok(await phone.evaluate(() => document.querySelector('aside').getBoundingClientRect().top >= document.querySelector('article').getBoundingClientRect().bottom)); // on a phone the small web is below the text
 
     await pc.evaluate(() => scrollTo(0, 150)); const place = await pc.evaluate(() => scrollY); assert.ok(place > 50);
     await comeBack(pc); await pc.waitForTimeout(400); assert.equal(await pc.evaluate(() => scrollY), place); // coming back does not move the page
@@ -1304,9 +1304,9 @@ describe('app', { concurrency: 8 }, () => {
     await pc.click('.marks button:text("Rusty")'); await pc.click('#map-link'); await pc.locator('.totals').waitFor(); await pc.evaluate(() => scrollTo(0, 150)); confirm();
     await pc.locator('.totals tfoot td', { hasText: '2' }).waitFor(); assert.deepEqual(await totals(pc), ['Basics 1 1 0 0', 'Trees 0 1 0 3', 'All notes 1 2 0 3']); assert.equal(await pc.evaluate(() => scrollY), place);
 
-    for (const width of [820, 700, 1280]) { // the map is drawn again for the new size, and as a list when it gets narrow
+    for (const width of [820, 700, 1280]) { // the web is drawn again for the new size, and there is a list when it gets narrow
       await pc.setViewportSize({ width, height: 680 });
-      await pc.waitForFunction(wide => { const web = document.querySelector('main > .web'); return wide ? web && Math.abs(web.getBoundingClientRect().width / web.viewBox.baseVal.width - 1) < 0.05 : !web && document.querySelector('.choices'); }, width > 760);
+      await pc.waitForFunction(wide => { const web = document.querySelector('main > .web'), box = web.getBoundingClientRect(), scale = box.width / web.viewBox.baseVal.width; return scale > 0.99 && scale < 1.51 && box.bottom + scrollY <= innerHeight && !document.querySelector('.choices') === wide; }, width > 760);
     }
     await phone.evaluate(() => { location.hash = '#map'; }); await phone.locator('.totals').waitFor();
     await phone.route('**/graphql', route => route.abort()); await phone.reload(); // no marks to show is not the same as no marks
@@ -1314,6 +1314,69 @@ describe('app', { concurrency: 8 }, () => {
     await phone.evaluate(() => { location.hash = '#note/a'; }); await phone.locator('main .quiet', { hasText: "Can't reach GitHub" }).waitFor(); // not "This note is not here."
     await phone.unroute('**/graphql'); github.libraries['me/notes'].files = {}; await phone.evaluate(() => { location.hash = '#map'; }); await comeBack(phone);
     await phone.locator('main .quiet', { hasText: 'No notes yet.' }).waitFor(); assert.equal(await phone.locator('.totals').count(), 0);
+  });
+
+  test('the switch shows topics or the whole web, and each device remembers its own', async t => {
+    const { github, device } = await start(t);
+    const files = github.libraries['me/notes'].files = {}, add = (slug, title, topic, body, more) => { files[`notes/${slug}.md`] = note(title, topic, body, more); };
+    add('a', 'Alpha', 'Basics', '[[Beta]], [[Gamma]] and [[Delta]]', 'mark: know it\n'); add('b', 'Beta', 'Basics', 'x', 'mark: rusty\n'); add('c', 'Gamma', 'Trees', 'x', 'mark: forgot\n'); add('d', 'Delta', 'Trees', 'x'); add('e', 'Epsilon', 'a/b % #1?', 'x');
+    const phone = await device(PHONE), pc = await device({ viewport: { width: 1280, height: 680 } }), shown = page => page.locator('.views [aria-pressed=true]').textContent();
+    const map = async page => { await page.evaluate(() => { location.hash = '#map'; }); await page.locator('.views').waitFor(); }, labels = async page => (await page.locator('main > .web a').evaluateAll(all => all.map(a => a.getAttribute('aria-label')))).sort();
+    await signIn(phone, github.url); await signIn(pc, github.url); await map(phone); await map(pc);
+    assert.deepEqual([await shown(phone), await shown(pc)], ['Topics', 'Whole web']);
+    assert.deepEqual(await labels(phone), ['Basics, 2 notes: 1 know it, 1 rusty', 'Trees, 2 notes: 1 forgot, 1 not marked', 'a/b % #1?, 1 note: 1 not marked']);
+    assert.deepEqual(await linesOf(phone, 'main > .web'), ['Basics-Trees']);
+    await phone.setViewportSize({ width: 844, height: 390 }); await phone.waitForTimeout(400); assert.equal(await shown(phone), 'Topics'); await phone.setViewportSize(PHONE.viewport); // turned, but still a phone
+
+    await phone.click('.web a[aria-label^="a/b"]'); await phone.locator('main h1', { hasText: 'a/b % #1?' }).waitFor(); await phone.reload(); await phone.locator('main h1', { hasText: 'a/b % #1?' }).waitFor();
+    await phone.click('.up'); await phone.click('.web a[aria-label^="Basics"]'); await phone.locator('main h1', { hasText: 'Basics' }).waitFor();
+    assert.deepEqual(await labels(phone), ['Alpha, know it', 'Beta, rusty', 'Trees, 2 notes: 1 forgot, 1 not marked']); assert.deepEqual(await linesOf(phone, 'main > .web'), ['Trees-a', 'a-b']);
+    add('s', 'Joins', 'Basics', 'x'); files['notes/s.md'] = Buffer.from(String(files['notes/s.md']).replace('Machine learning', 'SQL')); await comeBack(phone); // another subject with the same topic: this page stays what it is
+    await phone.locator('main h1', { hasText: 'Machine learning: Basics' }).waitFor(); assert.equal((await labels(phone)).length, 3); delete files['notes/s.md'];
+    for (const slug of 'ab') files[`notes/${slug}.md`] = Buffer.from(String(files[`notes/${slug}.md`]).replace('topic: Basics', 'topic: Start')); await comeBack(phone);
+    await phone.locator('main .quiet', { hasText: 'This topic is not here any more.' }).waitFor();
+    await phone.click('.views button:text("Whole web")'); assert.equal(await phone.locator('main .quiet').count(), 0); assert.equal((await labels(phone)).length, 5);
+
+    await pc.locator('.views button', { hasText: 'Topics' }).focus(); await pc.keyboard.press('Enter'); assert.equal(await pc.evaluate(() => document.activeElement.textContent), 'Topics');
+    for (const page of [phone, pc]) await page.reload(); for (const page of [phone, pc]) await page.locator('.views').waitFor();
+    assert.deepEqual([await shown(phone), await shown(pc)], ['Whole web', 'Topics']);
+    await pc.evaluate(() => localStorage.setItem('view', 'toString')); await pc.reload(); await pc.locator('.views').waitFor(); assert.equal(await shown(pc), 'Whole web');
+  });
+
+  test('the web fits the screen, covers nothing, and stays where it was when a note comes', async t => {
+    const { github, device } = await start(t);
+    const files = github.libraries['me/notes'].files = {}, topics = ['Basics', 'Preparing data', 'Regression', 'Classification', 'Trees and forests', 'Measuring results', 'Unsupervised', 'Neural networks', 'Text and language'];
+    for (let i = 0; i < 45; i++) files[`notes/n${i}.md`] = note(`Idea number ${i}`, topics[i % 9], i ? `[[Idea number ${i >> 1}]] ${i % 3 ? '' : `[[Idea number ${(i * 5 + 7) % 45}]]`}` : 'x', i % 4 ? 'mark: rusty\n' : '');
+    const phone = await device({ ...PHONE, viewport: { width: 360, height: 720 } }), pc = await device({ viewport: { width: 1280, height: 680 } });
+    const flaws = page => page.locator('main > .web').evaluate(web => { // in the numbers of the drawing
+      const items = [...web.querySelectorAll('a')].map(a => { const [x, y] = a.getAttribute('transform').match(/[\d.]+/g).map(Number), round = +(a.querySelector('.topic')?.getAttribute('r') ?? 7), boxes = [...a.querySelectorAll('text')].map(text => text.getBBox());
+        return { name: a.textContent, x, y, round, left: Math.min(x - round, ...boxes.map(b => x + b.x)), right: Math.max(x + round, ...boxes.map(b => x + b.x + b.width)), top: y - round, bottom: Math.max(y + round, ...boxes.map(b => y + b.y + b.height)) }; });
+      const { width, height } = web.viewBox.baseVal, found = items.filter(i => i.left < 0 || i.right > width || i.top < 0 || i.bottom > height).map(i => `${i.name} is cut off`);
+      items.forEach((a, i) => { for (const b of items.slice(i + 1)) if (a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom) found.push(`${a.name} covers ${b.name}`); });
+      for (const line of web.querySelectorAll('.line')) { const far = line.getTotalLength(), ends = [line.getPointAtLength(0), line.getPointAtLength(far)];
+        for (const i of items) if (!ends.some(end => Math.hypot(end.x - i.x, end.y - i.y) < 1)) for (let at = 0; at < far; at += 4) { const p = line.getPointAtLength(at); if (Math.hypot(p.x - i.x, p.y - i.y) < i.round) { found.push(`a line runs behind ${i.name}`); break; } } }
+      return found; });
+    const places = page => page.locator('main > .web a').evaluateAll(all => Object.fromEntries(all.map(a => [a.getAttribute('href'), a.getAttribute('transform').match(/[\d.]+/g).map(Number)])));
+    for (const page of [phone, pc]) { await signIn(page, github.url); await page.locator('#list a').first().waitFor({ state: 'attached' }); await page.evaluate(() => { location.hash = '#map'; }); await page.locator('.views').waitFor(); }
+    assert.ok(await phone.evaluate(() => document.querySelector('main > .web').getBoundingClientRect().bottom <= innerHeight)); // all nine topics on one phone screen
+    for (const page of [phone, pc]) for (const view of ['Topics', 'Whole web']) { await page.click(`.views button:text("${view}")`); assert.deepEqual(await flaws(page), [], view); }
+    await phone.click('.views button:text("Topics")'); for (const topic of topics) { await phone.click(`main > .web a[aria-label^="${topic},"]`); await phone.locator('.up').waitFor(); assert.deepEqual(await flaws(phone), [], topic); await phone.click('.up'); await phone.locator('.views').waitFor(); }
+
+    await pc.locator('main > .web a[href="#note/n7"]').focus();
+    const before = await places(pc); files['notes/loose.md'] = note('Joins', 'Joins', 'x'); files['notes/new.md'] = note('New idea', 'Basics', '[[Idea number 3]]');
+    await comeBack(pc); await pc.locator('main > .web a[href="#note/new"]').waitFor(); const now = await places(pc);
+    const moved = Object.entries(before).map(([href, [x, y]]) => Math.hypot(now[href][0] - x, now[href][1] - y)); assert.ok(Math.max(...moved) < 120 && moved.sort((a, b) => a - b)[22] < 30, `moved ${moved.map(Math.round)}`);
+    assert.deepEqual(await flaws(pc), []);
+    assert.equal(await pc.evaluate(() => document.activeElement.getAttribute('href')), '#note/n7');
+    await pc.click('.views button:text("Topics")'); assert.deepEqual(await flaws(pc), []); // with a topic that has no links
+    const apart = await pc.evaluate(async () => { // one rusty and one forgotten note among forty: the signs, 14 wide, must not cover each other
+      const { drawWeb } = await import('./web.js'), topic = { key: 'k', title: 'Big', r: 22, notes: Array.from({ length: 40 }, (_, i) => ({ mark: ['rusty', 'forgot'][i] ?? 'know it' })) };
+      const at = [...drawWeb([topic], [], { width: 300, height: 200, label: 'x', linkTo: () => '#' }).querySelectorAll('g[transform]')].map(g => g.getAttribute('transform').match(/-?[\d.]+/g).map(Number)); return Math.min(...at.flatMap((a, i) => at.slice(i + 1).map(b => Math.hypot(a[0] - b[0], a[1] - b[1])))); });
+    assert.ok(apart > 14, `${apart} apart`);
+  });
+
+  test('every file is asked for by its version, so an update never mixes old and new files', () => {
+    for (const [file, text] of Object.entries(stamped())) assert.equal(readFileSync(new URL(`../${file}`, import.meta.url), 'utf8'), text, `${file}: run "npm run stamp"`);
   });
 
   test('the new app still works with the page from before an update', async t => {
